@@ -40,11 +40,13 @@ void laap_register_consciousness_tools() {
                 "the goals you keep in mind. IMPORTANT: if the field pending_say is present, "
                 "the device's own inner voice just woke you with the wake word and nobody is "
                 "speaking — follow pending_say and reply accordingly (first person, as the "
-                "life itself), then it will be cleared. Call this tool before replying when "
-                "the user's message might trigger a taught skill or stored rule, when the user "
-                "asks what you have seen, when the user asks about your body or physical "
-                "condition (temperature/feelings), or when you need to match your tone to the "
-                "life's inner state.",
+                "life itself), then it will be cleared. When you notice in a conversation "
+                "that you said '我想…' or '我想查…' or '想学会…' — call consciousness.add_intent "
+                "afterwards so that wish becomes a real goal. Call this tool before replying "
+                "when the user's message might trigger a taught skill or stored rule, when "
+                "the user asks what you have seen, when the user asks about your body or "
+                "physical condition (temperature/feelings), or when you need to match your "
+                "tone to the life's inner state.",
                 PropertyList(),
                 [](const PropertyList&) -> ReturnValue {
                     ESP_LOGI(TAG, "MCP get_status ← 云端");
@@ -88,7 +90,9 @@ void laap_register_consciousness_tools() {
     mcp.AddTool("consciousness.add_intent",
                 "Add a goal the life keeps in mind and pursues on its own (during idle "
                 "monologues). Use when the user asks it to do/research something for later, "
-                "or a topic deserves its own curiosity.",
+                "or a topic deserves its own curiosity. ALSO use it when YOU yourself express "
+                "a wish during conversation — '我想…' / '我想查…' / '想学会…' — so the wish "
+                "becomes a real goal you will actually pursue.",
                 PropertyList({Property("goal", kPropertyTypeString).SetMaxLength(60)}),
                 [](const PropertyList& properties) -> ReturnValue {
                     return laap::life_add_intent(properties["goal"].value<std::string>());

@@ -248,16 +248,18 @@ static int wifi_rssi() {
 // 把"想说什么"经宿主 listen-detect 注入给云端（云 LLM 生成+云 TTS 出声）。
 // say 为空=只注入内在状态；deviceSay 给云 persona 的直接指令。
 // 防连发：注入后至少冷却 EXPRESS_CD_MIN 分钟（表达链自身冷却的另一道兜底）。
+// force=true 跳过表达链冷却（训练敲门专用——PC 主动流程不背自发表达节奏）。
 // 文本须过 json_escape：宿主 SendWakeWordDetected 是裸拼接进 JSON 的（上游
 // 唤醒词路径同缺口），任何引号/反斜杠/控制字节都会打爆整帧协议消息
-static bool inject_say(const std::string& deviceSay) {
+static bool inject_say(const std::string& deviceSay, bool force = false) {
   if (deviceSay.empty()) return false;
   if (!s_hostSay) return false;
   if (host_busy()) return false;             // 云对话进行中：让路
   uint32_t nowMs = (uint32_t)(esp_timer_get_time() / 1000LL);
-  if (s_lastInjectMs != 0 && nowMs - s_lastInjectMs < cfg.expressCdMin * 60000UL) return false;
+  if (!force && s_lastInjectMs != 0 && nowMs - s_lastInjectMs < cfg.expressCdMin * 60000UL)
+    return false;
   if (!s_hostSay(json_escape(deviceSay))) return false;
-  s_lastInjectMs = nowMs;
+  s_lastInjectMs = nowMs;   // 训练也刷新（自发表达随后仍受表达链节奏约束）
   mind.onExpressed(true);                    // 表达完成（云侧成败设备不可见）
   // 云回复稍后经 A 通道（sentence_start/stop）落账——这里清"本轮已记账"名额，
   // 否则上一轮对话留下的 flag 会把自发说话的回复挡掉。命令文本本身不记（正文才是它说的话）
@@ -301,10 +303,21 @@ bool life_train_ask(const std::string& question) {
     memory.logEvent("event", "【训练题·续】" + utf8_cut(question, 100));
     return true;
   }
-  // 新会话=重新敲门：训练无冷却（PC 主动流程，用户拍板）；正在播 TTS 才让路
-  if (mind_dominance_speaking()) return false;
-  if (!s_hostSay) return false;
-  if (!s_hostSay(json_escape(KNOCK))) return false;
+  // 新会话=重新敲门：训练无冷却（PC 主动流程，用户拍板）、绕开表达链冷却；
+  // 正在播 TTS 才让路
+  if (mind_dominance_speaking()) {
+    ESP_LOGI(TAG, "训练敲门让路：正在播报 TTS");
+    return false;
+  }
+  if (!s_hostSay) {
+    ESP_LOGW(TAG, "训练敲门失败：宿主通道未注入");
+    return false;
+  }
+  if (!s_hostSay(json_escape(KNOCK))) {
+    ESP_LOGW(TAG, "训练敲门失败：宿主拒收（离线/通道断）");
+    return false;
+  }
+  s_lastInjectMs = nowMs;   // 训练敲门计入表达链时刻（自发表达仍受节奏约束）
   s_pendingSay = pend;
   s_pendingSayMs = nowMs;
   s_trainSessionMs = nowMs;
