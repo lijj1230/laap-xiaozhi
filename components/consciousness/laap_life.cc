@@ -292,8 +292,9 @@ static uint32_t s_trainSessionMs = 0;   // 0=无会话；否则=会话锚点时�
 bool life_train_ask(const std::string& question) {
   if (question.empty()) return false;
   std::string pend =
-      "【训练】这不是主人说话，是你自己的成长课。请认真思考后回答下面这道题，"
-      "答案走心、具体、有你自己的经历和感受，不要客套：\n" + utf8_cut(question, 200);
+      "【训练·答题】刚才是敲门唤醒你，现在忘掉'刚睡醒打招呼'——你的唯一任务是回答"
+      "下面这道成长题。回答的第一句必须先复述题目的关键词，再展开：你自己的经历、"
+      "感受、具体的事。题目：\n" + utf8_cut(question, 200);
   uint32_t nowMs = (uint32_t)(esp_timer_get_time() / 1000LL);
   // 会话存续判据：3 分钟窗口内 **且** 宿主处于对话态。listening（等待轮）是
   // 续题的最佳时机；speaking（在说）不算——往它没说完的话里插题会撞车

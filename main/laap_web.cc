@@ -138,7 +138,7 @@ async function doSearch(){const q=$('q').value;if(!q)return;$('mres').textConten
  try{$('mres').textContent='【记忆】'+ (JSON.parse(await j('/api/memory?q='+encodeURIComponent(q))).text||'（无结果）')}catch(e){$('mres').textContent='搜索失败'}}
 async function doWebSearch(){const q=$('q').value;if(!q)return;$('mres').textContent='设备联网搜索中（最多 8 秒）…';
  try{$('mres').textContent='【网络】'+JSON.parse(await j('/api/websearch?q='+encodeURIComponent(q))).text}catch(e){$('mres').textContent='搜索失败'}}
-async function loadChat(){try{const t=JSON.parse(await j('/api/chat')).text;
+async function loadChat(){try{const t=JSON.parse(await j('/api/chat?n=120')).text;
  // 倒序展示：最新在最上面（行首是 "12. {...}"，按行号降序重排）
  const rows=t.split('\n').filter(Boolean).reverse();
  $('chat').textContent=rows.join('\n')}catch(e){}}
@@ -236,7 +236,16 @@ static esp_err_t h_status(httpd_req_t* req) {
 }
 
 static esp_err_t h_chat(httpd_req_t* req) {
-  return send_json(req, json_str_field(laap::memory.episodicNumberedTail(30)));
+  // n 可调（默认 80）：训练高峰期一轮课就有 9+ 条，30 条只够看两三门
+  char nbuf[16] = {0};
+  int n = 80;
+  if (httpd_req_get_url_query_str(req, nbuf, sizeof(nbuf)) == ESP_OK) {
+    char v[12] = {0};
+    if (httpd_query_key_value(nbuf, "n", v, sizeof(v)) == ESP_OK)
+      n = atoi(v) > 0 ? atoi(v) : 80;
+  }
+  if (n > 300) n = 300;
+  return send_json(req, json_str_field(laap::memory.episodicNumberedTail(n)));
 }
 
 static esp_err_t h_memory(httpd_req_t* req) {
