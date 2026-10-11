@@ -291,24 +291,22 @@ static uint32_t s_trainSessionMs = 0;   // 0=无会话；否则=会话锚点时�
 
 bool life_train_ask(const std::string& question) {
   if (question.empty()) return false;
-  std::string pend =
-      "【训练·答题】刚才是敲门唤醒你，现在忘掉'刚睡醒打招呼'——你的唯一任务是回答"
-      "下面这道成长题。回答的第一句必须先复述题目的关键词，再展开：你自己的经历、"
-      "感受、具体的事。题目：\n" + utf8_cut(question, 200);
   uint32_t nowMs = (uint32_t)(esp_timer_get_time() / 1000LL);
   // 会话存续判据：3 分钟窗口内 **且** 宿主处于对话态。listening（等待轮）是
   // 续题的最佳时机；speaking（在说）不算——往它没说完的话里插题会撞车
   bool listening = s_hostListening && s_hostListening();
   bool inSession = s_trainSessionMs != 0 && nowMs - s_trainSessionMs < 180000UL && listening;
   if (inSession) {
-    s_pendingSay = pend;
+    s_pendingSay = "【训练】请回答这道题（第一句先复述题目关键词再展开）：\n" +
+                   utf8_cut(question, 200);
     s_pendingSayMs = nowMs;
     s_trainSessionMs = nowMs;
     memory.logEvent("event", "【训练题·续】" + utf8_cut(question, 100));
     return true;
   }
-  // 新会话=重新敲门：训练无冷却（PC 主动流程）；listening/idle 都可敲门，
-  // speaking（正在播报）才让路
+  // 新会话：**题目直接进敲门文本**（"（训练）题干"作为 detect 文本到达云端）
+  // ——题目与唤醒同帧到达，零语境衰减（旧方案题目挂 pending_say 等下一轮，
+  // 唤醒惯性把它压成寒暄，白天实测跑题依旧）；正在播 TTS 才让路
   if (mind_dominance_speaking()) {
     ESP_LOGI(TAG, "训练敲门让路：正在播报 TTS");
     return false;
@@ -317,12 +315,14 @@ bool life_train_ask(const std::string& question) {
     ESP_LOGW(TAG, "训练敲门失败：宿主通道未注入");
     return false;
   }
-  if (!s_hostSay(json_escape(KNOCK))) {
+  std::string knock = std::string("（训练）") + utf8_cut(question, 120);
+  if (!s_hostSay(json_escape(knock))) {
     ESP_LOGW(TAG, "训练敲门失败：宿主拒收（离线/通道断）");
     return false;
   }
   s_lastInjectMs = nowMs;   // 训练敲门计入表达链时刻（自发表达仍受节奏约束）
-  s_pendingSay = pend;
+  s_pendingSay = "【训练】题目已随敲门送达（见唤醒文本）。请直接回答那道题，"
+                 "第一句先复述题目关键词再展开：你自己的经历、感受、具体的事。";
   s_pendingSayMs = nowMs;
   s_trainSessionMs = nowMs;
   {
