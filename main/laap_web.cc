@@ -247,6 +247,30 @@ static esp_err_t h_train(httpd_req_t* req) {
   return send_json(req, std::string(buf));
 }
 
+// 训练员沉淀行为规则（原版 rulesReflect 的 MCP 版——训练闭环第三件套）。
+// 合并模式：apply 是整表替换语义，直接投会抹掉已有规则——先取现值再拼接去重
+static esp_err_t h_train_rules(httpd_req_t* req) {
+  char r[400] = {0};
+  if (!url_get(req, "rules", r, sizeof(r)) || r[0] == 0)
+    return send_json(req, std::string("{\"ok\":false}"));
+  std::string merged = laap::rules.text();
+  if (!merged.empty()) merged += "\n";
+  merged += r;
+  bool ok = laap::life_apply_rules(merged);
+  ESP_LOGI(TAG, "训练员沉淀规则：%s（+%s）", ok ? "✓" : "✗", r);
+  return send_json(req, std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
+}
+
+// 训练员注册口令技能（原版教训：核心目标类内容必须落技能表逐字固化）
+static esp_err_t h_train_teach(httpd_req_t* req) {
+  char trig[64] = {0}, instr[128] = {0};
+  if (!url_get(req, "trigger", trig, sizeof(trig)) || !url_get(req, "instruction", instr, sizeof(instr)))
+    return send_json(req, std::string("{\"ok\":false}"));
+  bool ok = laap::life_teach_skill(trig, instr);
+  ESP_LOGI(TAG, "训练员教技能：%s「%s」→「%s」", ok ? "✓" : "✗", trig, instr);
+  return send_json(req, std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
+}
+
 static esp_err_t h_prompt(httpd_req_t* req) {
   std::string out;
   std::string sk = laap::skills.promptLine();
@@ -305,6 +329,8 @@ static void web_task(void*) {
       {.uri = "/api/memory", .method = HTTP_GET, .handler = h_memory},
       {.uri = "/api/websearch", .method = HTTP_GET, .handler = h_websearch},
       {.uri = "/api/train", .method = HTTP_GET, .handler = h_train},
+      {.uri = "/api/train_rules", .method = HTTP_GET, .handler = h_train_rules},
+      {.uri = "/api/train_teach", .method = HTTP_GET, .handler = h_train_teach},
       {.uri = "/api/prompt", .method = HTTP_GET, .handler = h_prompt},
       {.uri = "/api/config", .method = HTTP_GET, .handler = h_cfg_get},
       {.uri = "/api/config", .method = HTTP_POST, .handler = h_cfg_post},
