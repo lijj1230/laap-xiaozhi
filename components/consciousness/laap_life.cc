@@ -45,6 +45,8 @@ static bool s_screenOff = false;
 static uint32_t s_lastActiveMs = 0;
 // 宿主"正在播 TTS"探测（main 注入）；nullptr=无此探测（按不忙处理）
 static bool (*s_hostSpeaking)(void) = nullptr;
+// 宿主"聆听等待轮"探测（main 注入）——训练续题的最佳时机信号
+static bool (*s_hostListening)(void) = nullptr;
 
 // ---- A+B 双通道记账去重（A=宿主旁听挂点自动 / B=MCP log_turn 云端主动）----
 static std::string s_pairUser;               // 悬挂等待配对的 user 话
@@ -73,6 +75,7 @@ void life_set_host_busy(HostBusyFn fn) { s_hostBusy = fn; }
 void life_set_host_say(bool (*fn)(const std::string&)) { s_hostSay = fn; }
 void life_set_screen(void (*fn)(bool on)) { s_setScreen = fn; }
 void life_set_host_speaking(bool (*fn)()) { s_hostSpeaking = fn; }
+void life_set_host_listening(bool (*fn)()) { s_hostListening = fn; }
 
 // 训练敲门用：true=正在播 TTS（此刻不能抢话筒）
 static bool mind_dominance_speaking() { return s_hostSpeaking && s_hostSpeaking(); }
@@ -292,10 +295,10 @@ bool life_train_ask(const std::string& question) {
       "【训练】这不是主人说话，是你自己的成长课。请认真思考后回答下面这道题，"
       "答案走心、具体、有你自己的经历和感受，不要客套：\n" + utf8_cut(question, 200);
   uint32_t nowMs = (uint32_t)(esp_timer_get_time() / 1000LL);
-  // 会话存续判据：3 分钟窗口内 **且** 宿主处于对话态（listening=等下一轮、
-  // speaking=在说——都算会话活着；idle=真结束）。只看时间窗会把题挂进死会话
-  bool convAlive = s_hostBusy && s_hostBusy();   // listening/speaking 都为 true
-  bool inSession = s_trainSessionMs != 0 && nowMs - s_trainSessionMs < 180000UL && convAlive;
+  // 会话存续判据：3 分钟窗口内 **且** 宿主处于对话态。listening（等待轮）是
+  // 续题的最佳时机；speaking（在说）不算——往它没说完的话里插题会撞车
+  bool listening = s_hostListening && s_hostListening();
+  bool inSession = s_trainSessionMs != 0 && nowMs - s_trainSessionMs < 180000UL && listening;
   if (inSession) {
     s_pendingSay = pend;
     s_pendingSayMs = nowMs;
@@ -303,8 +306,8 @@ bool life_train_ask(const std::string& question) {
     memory.logEvent("event", "【训练题·续】" + utf8_cut(question, 100));
     return true;
   }
-  // 新会话=重新敲门：训练无冷却（PC 主动流程，用户拍板）、绕开表达链冷却；
-  // 正在播 TTS 才让路
+  // 新会话=重新敲门：训练无冷却（PC 主动流程）；listening/idle 都可敲门，
+  // speaking（正在播报）才让路
   if (mind_dominance_speaking()) {
     ESP_LOGI(TAG, "训练敲门让路：正在播报 TTS");
     return false;
@@ -345,6 +348,23 @@ static std::string time_slot_cn() {
 }
 
 // ============================================================
+// C4 表达前自评（原版 v3.61 语义）："想一下该不该说"。
+// 抑制分 = C3 表达增益缺口 + 静音窗边缘项；≥0.75 撤回本次表达——
+// 表达欲按"内部预演"消费（onExpressSuppressed：不给愉悦，防强化沉默）
+// ============================================================
+static bool c4_should_withhold(const char* tag) {
+  float inhibit = 0;
+  if (mind.expressGain() < 0.7f) inhibit += (0.7f - mind.expressGain()) * 1.6f;
+  if (in_quiet_window()) inhibit += 0.25f;   // 静音窗边缘：哪怕强行表达也压一把
+  if (inhibit >= 0.75f) {
+    mind.onExpressSuppressed();
+    ESP_LOGI(TAG, "C4 自评抑制 %.2f>=0.75：撤回%s（想了想还是不说）", inhibit, tag);
+    return true;
+  }
+  return false;
+}
+
+// ============================================================
 // 表达链：dominance 过阈值 → 把内在状态注入云端让 persona 开口
 // ============================================================
 static void try_express(bool forced, const char* trigger) {
@@ -356,6 +376,7 @@ static void try_express(bool forced, const char* trigger) {
   static uint32_t s_lastTryMs = 0;
   if (!forced && s_lastTryMs != 0 && nowMs - s_lastTryMs < cd) return;
   s_lastTryMs = nowMs;
+  if (!forced && c4_should_withhold("表达")) return;   // C4：非强令表达先过自评
 
   char pend[448];   // 心声文本走 pending_say（std::string 承载），此处仅为格式化暂存
   std::string goal = mind.goalCn();

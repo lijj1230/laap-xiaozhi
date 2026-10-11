@@ -23,6 +23,7 @@
 #include "laap_search.h"
 #include "laap_util.h"
 
+#include "application.h"
 #include "wifi_manager.h"
 
 #define TAG "laap_web"
@@ -137,7 +138,10 @@ async function doSearch(){const q=$('q').value;if(!q)return;$('mres').textConten
  try{$('mres').textContent='【记忆】'+ (JSON.parse(await j('/api/memory?q='+encodeURIComponent(q))).text||'（无结果）')}catch(e){$('mres').textContent='搜索失败'}}
 async function doWebSearch(){const q=$('q').value;if(!q)return;$('mres').textContent='设备联网搜索中（最多 8 秒）…';
  try{$('mres').textContent='【网络】'+JSON.parse(await j('/api/websearch?q='+encodeURIComponent(q))).text}catch(e){$('mres').textContent='搜索失败'}}
-async function loadChat(){try{$('chat').textContent=JSON.parse(await j('/api/chat')).text}catch(e){}}
+async function loadChat(){try{const t=JSON.parse(await j('/api/chat')).text;
+ // 倒序展示：最新在最上面（行首是 "12. {...}"，按行号降序重排）
+ const rows=t.split('\n').filter(Boolean).reverse();
+ $('chat').textContent=rows.join('\n')}catch(e){}}
 async function loadPrompt(){try{$('prompt').textContent=JSON.parse(await j('/api/prompt')).text||'（还没有教过技能/规则/目标）'}catch(e){}}
 function tick(){loadStatus();loadHeap()}
 tick();loadCfg();loadChat();loadPrompt();setInterval(tick,5000);
@@ -210,6 +214,23 @@ static esp_err_t h_status(httpd_req_t* req) {
   if (!ip.empty() && s.size() > 1 && s.back() == '}') {
     s.pop_back();
     s += ",\"ip\":\"" + ip + "\"}";
+  }
+  // 设备状态（训练脚本轮询投题时机用：idle/listening/speaking/connecting）
+  const char* st = "unknown";
+  switch (Application::GetInstance().GetDeviceState()) {
+    case kDeviceStateIdle:       st = "idle"; break;
+    case kDeviceStateListening:  st = "listening"; break;
+    case kDeviceStateSpeaking:   st = "speaking"; break;
+    case kDeviceStateConnecting: st = "connecting"; break;
+    case kDeviceStateActivating: st = "activating"; break;
+    case kDeviceStateStarting:   st = "starting"; break;
+    case kDeviceStateNotifying:  st = "notifying"; break;
+    case kDeviceStateUpgrading:  st = "upgrading"; break;
+    default: break;
+  }
+  if (s.size() > 1 && s.back() == '}') {
+    s.pop_back();
+    s += ",\"device_state\":\"" + std::string(st) + "\"}";
   }
   return send_json(req, s);
 }

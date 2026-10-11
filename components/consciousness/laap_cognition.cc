@@ -394,6 +394,9 @@ float Cognition::broadcastSalience(const char* kind, const std::string& text, fl
   bcTh_ = th;
   if (salience < th) {
     ESP_LOGI("laap_bc", "%s %.2f<%.2f 未赢得", kind, salience, th);
+    // C1→C3 负反馈：被忽略的念头学会沉默（原版意识弹性来源；
+    // 抑制表达增益 ~90 分钟半衰回中，防"每次都想说"的锁死）
+    onNegativeFeedback("bc-denied");
     return salience;
   }
   bcCount_++;
