@@ -43,10 +43,6 @@ static uint32_t s_lastInjectMs = 0;          // 上次 detect 注入时刻（防
 static void (*s_setScreen)(bool on) = nullptr;
 static bool s_screenOff = false;
 static uint32_t s_lastActiveMs = 0;
-// 宿主"正在播 TTS"探测（main 注入）；nullptr=无此探测（按不忙处理）
-static bool (*s_hostSpeaking)(void) = nullptr;
-// 宿主"聆听等待轮"探测（main 注入）——训练续题的最佳时机信号
-static bool (*s_hostListening)(void) = nullptr;
 
 // ---- A+B 双通道记账去重（A=宿主旁听挂点自动 / B=MCP log_turn 云端主动）----
 static std::string s_pairUser;               // 悬挂等待配对的 user 话
@@ -58,6 +54,10 @@ static std::string s_asstBuf;                // A 通道句片累积（tts stop 
 // 状态快照互斥：心跳任务更新（写者），MCP 回调读（拷贝）
 static std::mutex s_snapMux;
 static std::string s_statusSnap = "{}";
+// 目标表快照（心跳同写者维护；MCP add_intent 去重直答读它——云端对同一目标
+// 重复调 add_intent 时必须拿到 false 才能停：训练题"说说你想查证的当目标"曾把
+// 模型自己答案里的"我想…"反复喂回 add_intent，形成 调用→重生成→再调用 死循环）
+static std::string s_intentsSnap;
 // 宿主注入回调（main 提供）：把想说的话经 listen-detect 发给云端，云 LLM+TTS 出声
 static bool (*s_hostSay)(const std::string&) = nullptr;
 // 主控内置 die 温传感器（启动时装好；nullptr=不可用，此时 bodyTempC=0 即未知）
@@ -74,11 +74,6 @@ static uint32_t s_pendingSayMs = 0;
 void life_set_host_busy(HostBusyFn fn) { s_hostBusy = fn; }
 void life_set_host_say(bool (*fn)(const std::string&)) { s_hostSay = fn; }
 void life_set_screen(void (*fn)(bool on)) { s_setScreen = fn; }
-void life_set_host_speaking(bool (*fn)()) { s_hostSpeaking = fn; }
-void life_set_host_listening(bool (*fn)()) { s_hostListening = fn; }
-
-// 训练敲门用：true=正在播 TTS（此刻不能抢话筒）
-static bool mind_dominance_speaking() { return s_hostSpeaking && s_hostSpeaking(); }
 
 static void note_activity_locked() {
   // 活动即点亮屏幕（息屏后任何对话/工具动静都唤醒）
@@ -195,7 +190,21 @@ int life_apply_rules(const std::string& rulesText) {
 }
 
 bool life_add_intent(const std::string& text) {
-  enqueue_note(5, utf8_cut(text, 60));
+  // 归一化与 mind.addIntent 同款（60B 截断 + 行式分隔符消毒），先对目标表
+  // 快照做包含检查：重复登记直接 false 直答（云端拿到 false 才会停止重复调用）
+  std::string t = utf8_cut(text, 60);
+  for (size_t p; (p = t.find('|')) != std::string::npos; ) t[p] = ' ';
+  for (size_t p; (p = t.find('\n')) != std::string::npos; ) t[p] = ' ';
+  for (size_t p; (p = t.find('\r')) != std::string::npos; ) t[p] = ' ';
+  if (t.length() < 6) return false;
+  {
+    std::lock_guard<std::mutex> g(s_snapMux);
+    if (!s_intentsSnap.empty() && s_intentsSnap.find(t) != std::string::npos) {
+      ESP_LOGI(TAG, "add_intent 去重：目标已在心里「%s」", t.c_str());
+      return false;
+    }
+  }
+  enqueue_note(5, t);
   return true;
 }
 
@@ -251,18 +260,17 @@ static int wifi_rssi() {
 // 把"想说什么"经宿主 listen-detect 注入给云端（云 LLM 生成+云 TTS 出声）。
 // say 为空=只注入内在状态；deviceSay 给云 persona 的直接指令。
 // 防连发：注入后至少冷却 EXPRESS_CD_MIN 分钟（表达链自身冷却的另一道兜底）。
-// force=true 跳过表达链冷却（训练敲门专用——PC 主动流程不背自发表达节奏）。
 // 文本须过 json_escape：宿主 SendWakeWordDetected 是裸拼接进 JSON 的（上游
 // 唤醒词路径同缺口），任何引号/反斜杠/控制字节都会打爆整帧协议消息
-static bool inject_say(const std::string& deviceSay, bool force = false) {
+static bool inject_say(const std::string& deviceSay) {
   if (deviceSay.empty()) return false;
   if (!s_hostSay) return false;
   if (host_busy()) return false;             // 云对话进行中：让路
   uint32_t nowMs = (uint32_t)(esp_timer_get_time() / 1000LL);
-  if (!force && s_lastInjectMs != 0 && nowMs - s_lastInjectMs < cfg.expressCdMin * 60000UL)
+  if (s_lastInjectMs != 0 && nowMs - s_lastInjectMs < cfg.expressCdMin * 60000UL)
     return false;
   if (!s_hostSay(json_escape(deviceSay))) return false;
-  s_lastInjectMs = nowMs;   // 训练也刷新（自发表达随后仍受表达链节奏约束）
+  s_lastInjectMs = nowMs;   // 刷新注入时刻（表达链冷却基准）
   mind.onExpressed(true);                    // 表达完成（云侧成败设备不可见）
   // 云回复稍后经 A 通道（sentence_start/stop）落账——这里清"本轮已记账"名额，
   // 否则上一轮对话留下的 flag 会把自发说话的回复挡掉。命令文本本身不记（正文才是它说的话）
@@ -282,55 +290,13 @@ static bool knock_and_pend(const std::string& pending) {
   return true;
 }
 
-// 训练通道：PC 训练脚本（train_xiaozhi.py）经面板把思考题敲进云端对话。
-// 会话经济学：一次敲门=打开一个完整对话会话（speaking↔listening 循环，
-// 静默 ~75s 才 goodbye）——会话存续期间（首次敲开后 3 分钟）连续投题
-// 免冷却（只挂 pending_say，云端下一轮 get_status 拉走继续说）；
-// 会话已死才重新敲门（吃 EXPRESS_CD_MIN 冷却）
-static uint32_t s_trainSessionMs = 0;   // 0=无会话；否则=会话锚点时刻
-
-bool life_train_ask(const std::string& question) {
-  if (question.empty()) return false;
-  std::string pend =
-      "【训练·答题】刚才是敲门唤醒你，现在忘掉'刚睡醒打招呼'——你的唯一任务是回答"
-      "下面这道成长题。回答的第一句必须先复述题目的关键词，再展开：你自己的经历、"
-      "感受、具体的事。题目：\n" + utf8_cut(question, 200);
+// 主人活跃期静默：交互后 N 分钟内不自主搭话。训练/长对话的问答间隙里
+// 独白与表达会按"静默计时"开口（实测 16:03 独白、16:20 提醒两次插入
+// 训练节奏）——主人刚说过话就不该自言自语，等他真的离开再开口
+static bool owner_recent(uint32_t ms) {
+  if (mind.lastUserMs == 0) return false;
   uint32_t nowMs = (uint32_t)(esp_timer_get_time() / 1000LL);
-  // 会话存续判据：3 分钟窗口内 **且** 宿主处于对话态。listening（等待轮）是
-  // 续题的最佳时机；speaking（在说）不算——往它没说完的话里插题会撞车
-  bool listening = s_hostListening && s_hostListening();
-  bool inSession = s_trainSessionMs != 0 && nowMs - s_trainSessionMs < 180000UL && listening;
-  if (inSession) {
-    s_pendingSay = pend;
-    s_pendingSayMs = nowMs;
-    s_trainSessionMs = nowMs;
-    memory.logEvent("event", "【训练题·续】" + utf8_cut(question, 100));
-    return true;
-  }
-  // 新会话=重新敲门：训练无冷却（PC 主动流程）；listening/idle 都可敲门，
-  // speaking（正在播报）才让路
-  if (mind_dominance_speaking()) {
-    ESP_LOGI(TAG, "训练敲门让路：正在播报 TTS");
-    return false;
-  }
-  if (!s_hostSay) {
-    ESP_LOGW(TAG, "训练敲门失败：宿主通道未注入");
-    return false;
-  }
-  if (!s_hostSay(json_escape(KNOCK))) {
-    ESP_LOGW(TAG, "训练敲门失败：宿主拒收（离线/通道断）");
-    return false;
-  }
-  s_lastInjectMs = nowMs;   // 训练敲门计入表达链时刻（自发表达仍受节奏约束）
-  s_pendingSay = pend;
-  s_pendingSayMs = nowMs;
-  s_trainSessionMs = nowMs;
-  {
-    std::lock_guard<std::mutex> g(s_noteMux);
-    s_asstLoggedThisTurn = false;   // 云回复照常落账（与 inject_say 同款）
-  }
-  memory.logEvent("event", "【训练题】" + utf8_cut(question, 100));
-  return true;
+  return (int32_t)(nowMs - mind.lastUserMs) < (int32_t)ms;
 }
 
 // F2 时间感（提示注入用；云 persona 也能自己看钟，这只是让指令更具体）
@@ -372,6 +338,7 @@ static void try_express(bool forced, const char* trigger) {
   // 硬性最小间隔在 inject_say 内（冷却/防连发）；这里只管"该不该说"的认知门
   if (!forced && in_quiet_window()) return;    // 静音窗只拦"需求自己涨上来的"
   if (!forced && host_busy()) return;          // 宿主对话中让路，不占冷却
+  if (!forced && owner_recent(5 * 60000UL)) return;   // 主人刚还在说话：不插话
   uint32_t nowMs = (uint32_t)(esp_timer_get_time() / 1000LL);
   uint32_t cd = cfg.expressCdMin * 60000UL;
   static uint32_t s_lastTryMs = 0;
@@ -398,6 +365,7 @@ static void try_express(bool forced, const char* trigger) {
 static bool try_monologue(bool force) {
   (void)force;   // 诊断直通保留语义位；当前唯一调用方走 false
   if (host_busy()) return false;
+  if (owner_recent(5 * 60000UL)) return false;   // 主人活跃期（含问答间隙）：不独白
   // 意图驱动：隔一轮把第一号目标当作出题方向
   static uint8_t s_monoSeq = 0;
   bool wantIntent = mind.intentCount() > 0 && (s_monoSeq & 1);
@@ -624,29 +592,35 @@ static void life_task(void*) {
         }
       }
     }
-    // ---- 意图提醒：对话刚结束（主人还在附近），心里有惦记的事就自然提一句 ----
-    // 触发=宿主忙→闲的边沿（TTS 播完、聆听窗收尾）；冷却 60 分钟防每轮都提；
-    // 多目标轮转（每次提一个，不重复唠叨同一个）
+    // ---- 意图提醒：对话结束后（主人安静下来）心里有惦记的事就自然提一句 ----
+    // 边沿（忙→闲）只负责"武装"；真正开口要等主人安静 ≥3 分钟 + 宿主空闲——
+    // 否则会在问答/教学的间隙抢话（2026-10-11 实测：开机后首轮教学答完 10 秒
+    // 就插话；旧逻辑 s_lastRemindMs==0 使每次开机后第一轮必插）。冷却 60 分钟
+    // 防每轮都提；多目标轮转（每次提一个，不重复唠叨同一个）
     static bool s_prevBusy = false;
+    static bool s_remindArmed = false;
     static uint32_t s_lastRemindMs = 0;
     static uint8_t s_remindSeq = 0;
     {
       bool busyNow = host_busy();
+      uint32_t cd = 60 * 60000UL;
       if (s_prevBusy && !busyNow && mind.intentCount() > 0 && !in_quiet_window()) {
-        uint32_t cd = 60 * 60000UL;
-        if (s_lastRemindMs == 0 || nowMs - s_lastRemindMs > cd) {
-          int idx = s_remindSeq % mind.intentCount();
-          char pend[416];
-          snprintf(pend, sizeof(pend),
-                   "【心声】主人刚跟你聊完，还在附近。你心里一直惦记着：「%s」。"
-                   "请用一两句自然的话主动跟主人提起它——说说你为什么惦记、有什么想法，"
-                   "或想请主人一起做的事。不要生硬汇报，不要连问多个问题。",
-                   mind.intent(idx).c_str());
-          if (knock_and_pend(pend)) {
-            s_remindSeq++;
-            s_lastRemindMs = nowMs;
-            ESP_LOGI(TAG, "意图提醒挂起（第 %d/%d 件）", idx + 1, mind.intentCount());
-          }
+        if (s_lastRemindMs == 0 || nowMs - s_lastRemindMs > cd) s_remindArmed = true;
+      }
+      if (s_remindArmed && !busyNow && mind.intentCount() > 0 && !in_quiet_window() &&
+          !owner_recent(3 * 60000UL)) {
+        int idx = s_remindSeq % mind.intentCount();
+        char pend[416];
+        snprintf(pend, sizeof(pend),
+                 "【心声】主人刚跟你聊完，还在附近。你心里一直惦记着：「%s」。"
+                 "请用一两句自然的话主动跟主人提起它——说说你为什么惦记、有什么想法，"
+                 "或想请主人一起做的事。不要生硬汇报，不要连问多个问题。",
+                 mind.intent(idx).c_str());
+        if (knock_and_pend(pend)) {
+          s_remindSeq++;
+          s_lastRemindMs = nowMs;
+          s_remindArmed = false;
+          ESP_LOGI(TAG, "意图提醒挂起（第 %d/%d 件）", idx + 1, mind.intentCount());
         }
       }
       s_prevBusy = busyNow;
@@ -694,6 +668,7 @@ static void life_task(void*) {
     //      "声音"人设由 xiaozhi.me 角色介绍定义；这里供"该遵守什么"）----
     {
       std::string snap = mind.worldJson();
+      std::string intentsNow = mind.intentsLine();
       if (!snap.empty() && snap.back() == '}') {
         snap.pop_back();
         char extra[64];
@@ -703,7 +678,7 @@ static void life_task(void*) {
         if (!sk.empty()) snap += ",\"skills\":\"" + json_escape(sk) + "\"";
         std::string rl = rules.promptLine();
         if (!rl.empty()) snap += ",\"rules\":\"" + json_escape(rl) + "\"";
-        std::string it = mind.intentsLine();
+        std::string it = intentsNow;
         if (!it.empty()) snap += ",\"intents\":\"" + json_escape(it) + "\"";
         // C1 全局广播：预期落空等显著事件 30 分钟内的"此刻占据注意"——
         // 原版经系统提示词注入；MCP-first 后并入快照（否则写了没人读，断供）
@@ -723,6 +698,7 @@ static void life_task(void*) {
       }
       std::lock_guard<std::mutex> g(s_snapMux);
       s_statusSnap = snap;
+      s_intentsSnap = std::move(intentsNow);   // 目标表快照（MCP add_intent 去重读）
     }
   }
 }

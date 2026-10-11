@@ -89,10 +89,10 @@ void laap_register_consciousness_tools() {
 
     mcp.AddTool("consciousness.add_intent",
                 "Add a goal the life keeps in mind and pursues on its own (during idle "
-                "monologues). Use when the user asks it to do/research something for later, "
-                "or a topic deserves its own curiosity. ALSO use it when YOU yourself express "
-                "a wish during conversation — '我想…' / '我想查…' / '想学会…' — so the wish "
-                "becomes a real goal you will actually pursue.",
+                "monologues). Use ONLY when the user asks it to remember/research something "
+                "for later, or one clearly NEW wish surfaces — at most ONE goal per reply. "
+                "Returns false when the same goal is already known: then do NOT call it "
+                "again for that goal and do NOT repeat or re-say your answer.",
                 PropertyList({Property("goal", kPropertyTypeString).SetMaxLength(60)}),
                 [](const PropertyList& properties) -> ReturnValue {
                     return laap::life_add_intent(properties["goal"].value<std::string>());
