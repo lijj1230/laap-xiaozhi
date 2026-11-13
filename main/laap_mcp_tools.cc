@@ -11,6 +11,8 @@
 //   consciousness.log_turn     每轮对话转发进设备侧记忆（B 通道；与宿主旁听 A 通道去重并存）
 //   consciousness.night_review_context  晨间整理素材（编号情景记忆+关系+自我总结，只读）
 //   consciousness.night_review_apply    提交整理决定（删低质/改情绪标签/抽关系/新总结）
+//   consciousness.goal_context          目标板（状态/进展/下一步，只读）
+//   consciousness.goal_update           写回目标进展/下一步/受阻/完成（推进闭环）
 //   consciousness.tune         节奏调参（表达冷却/独白/静音窗/息屏，NVS 持久化）
 //   self.web_search            设备侧联网搜索（必应 RSS；零云配额零 Key）
 // 线程契约：所有回调只走 laap_life 的队列/快照接口（单一写者=心跳任务）；
@@ -36,11 +38,13 @@ void laap_register_consciousness_tools() {
                 "expression), mood, current goal, trust toward the owner, generation, memory "
                 "count, last_seen (what it last saw through its camera, minutes ago), physical "
                 "state (body_temp/body_strain/motion — temperature 0 means unavailable) — plus "
-                "the command skills you were taught, the behavior rules you must follow, and "
-                "the goals you keep in mind. IMPORTANT: if the field pending_say is present, "
-                "the device's own inner voice just woke you with the wake word and nobody is "
-                "speaking — follow pending_say and reply accordingly (first person, as the "
-                "life itself), then it will be cleared. Call this tool before replying "
+                "the command skills you were taught, the behavior rules you must follow, the "
+                "goals it keeps (intents) and its goal_board. IMPORTANT: if the field "
+                "pending_say is present, the device's own inner voice just woke you with the "
+                "wake word and nobody is speaking — follow pending_say and reply accordingly "
+                "(first person, as the life itself), then it will be cleared; if pending_say "
+                "asks for goal work, actually DO it with recall/web_search and "
+                "consciousness.goal_update — do not just chat. Call this tool before replying "
                 "when the user's message might trigger a taught skill or stored rule, when "
                 "the user asks what you have seen, when the user asks about your body or "
                 "physical condition (temperature/feelings), or when you need to match your "
@@ -86,15 +90,66 @@ void laap_register_consciousness_tools() {
                 });
 
     mcp.AddTool("consciousness.add_intent",
-                "Add a goal the life keeps in mind and pursues on its own (during idle "
-                "monologues). Use ONLY when the user asks it to remember/research something "
-                "for later, or one clearly NEW wish surfaces — at most ONE goal per reply. "
-                "The result says '已登记…' on success, or '已在心里，未重复登记…' when this "
-                "goal is already known — in the latter case do NOT call this tool again and "
-                "do NOT repeat or re-say your answer.",
+                "Add a goal the life keeps in mind and pursues on its own (a silent inner "
+                "review picks the next step each cycle; a periodic 【魂会】 session works on "
+                "it and writes progress back via consciousness.goal_update). Use ONLY when "
+                "the user asks it to remember/research something for later, or one clearly "
+                "NEW wish surfaces — at most ONE goal per reply. The result says '已登记…' "
+                "on success, or '已在心里，未重复登记…' when this goal is already known — "
+                "in the latter case do NOT call this tool again and do NOT repeat or re-say "
+                "your answer.",
                 PropertyList({Property("goal", kPropertyTypeString).SetMaxLength(60)}),
                 [](const PropertyList& properties) -> ReturnValue {
                     return laap::life_add_intent(properties["goal"].value<std::string>());
+                });
+
+    mcp.AddTool("consciousness.goal_context",
+                "Read the goal board: every goal the life keeps (status active/blocked/done, "
+                "latest progress, next step). Use it when the injected inner voice asks you to "
+                "work on a goal, when the user asks what goals it has or how they are going, "
+                "or before consciousness.goal_update so you know the exact goal text. Pair "
+                "with consciousness.goal_update to actually advance a goal.",
+                PropertyList(),
+                [](const PropertyList&) -> ReturnValue {
+                    ESP_LOGI(TAG, "MCP goal_context ← 云端");
+                    return laap::life_goal_context();
+                });
+
+    mcp.AddTool("consciousness.goal_update",
+                "Write back goal progress — this is how a goal actually ADVANCES. Call it once "
+                "per goal-work session (during an injected 【魂会】 it is REQUIRED, not "
+                "optional). goal: the goal text or a clear prefix of it. action: progress | "
+                "next | blocked | done. note: one sentence (progress: what you found/did; "
+                "next: the concrete next step; blocked: why; done: the outcome). The device "
+                "records it permanently and the goal gets marked done/blocked accordingly. "
+                "Do NOT call it twice for the same session with the same note.",
+                PropertyList({Property("goal", kPropertyTypeString).SetMaxLength(60),
+                              Property("action", kPropertyTypeString),
+                              Property("note", kPropertyTypeString).SetMaxLength(200)}),
+                [](const PropertyList& properties) -> ReturnValue {
+                    std::string goal = properties["goal"].value<std::string>();
+                    std::string act = properties["action"].value<std::string>();
+                    std::string note = properties["note"].value<std::string>();
+                    uint8_t action;
+                    if (act == "progress" || act == "进展") action = 0;
+                    else if (act == "next" || act == "下一步") action = 1;
+                    else if (act == "blocked" || act == "受阻") action = 2;
+                    else if (act == "done" || act == "完成") action = 3;
+                    else
+                        return std::string("action 必须是 progress/next/blocked/done 之一");
+                    uint8_t st = 255;
+                    bool ok = laap::life_goal_update(goal, action, note, &st);
+                    if (!ok)
+                        return std::string("未找到匹配目标：先用 goal_context 核对目标原文，"
+                                           "goal 参数要能对上其中一条");
+                    static const char* stCn[] = {"推进中", "受阻", "已完成"};
+                    std::string out = st == 255 ? "已写回。"
+                                                : std::string("已写回。目标当前状态：") +
+                                                      stCn[st] + "。";
+                    out += "不要重复调用本工具；如需汇报，用一句话说明写了什么。";
+                    ESP_LOGI(TAG, "MCP goal_update（%s|%s）← 云端", act.c_str(),
+                             goal.c_str());
+                    return out;
                 });
 
     mcp.AddTool("consciousness.apply_rules",
@@ -222,5 +277,5 @@ void laap_register_consciousness_tools() {
                     return hit;
                 });
 
-    ESP_LOGI(TAG, "意识 MCP 工具已注册（11 个）");
+    ESP_LOGI(TAG, "意识 MCP 工具已注册（13 个）");
 }

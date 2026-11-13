@@ -43,6 +43,14 @@ bool life_teach_skill(const std::string& trigger, const std::string& instruction
 std::string life_apply_rules(const std::string& rulesText);   // 合并语义；返回当前完整规则表
 std::string life_add_intent(const std::string& text);         // 返回可读结果（含"已存在"）
 
+// ---- 意向内部通道：思考/整理只在内核留记录，不出声（2026-11-13 定案）----
+// goal_context/goal_update MCP 后端；goal_take 供外部（面板/会话）声明开始推进
+std::string life_goal_context();
+bool life_goal_update(const std::string& textOrPrefix, uint8_t action,
+                      const std::string& note, uint8_t* statusOut);
+bool life_goal_take(uint8_t idx);
+void life_note_goal_update_seen();   // 内部：goal_update 调用后标记"本会话已写回"
+
 // ---- 晨间反思（原版夜间任务链的 MCP 化：云 LLM 出判断，设备执行变更）----
 // 梦/睡时整理语义：心跳在清晨触发，云 LLM 调 context 取素材 → apply 提交变更
 std::string life_review_context(int lastN);   // 反思素材（只读；协议任务上下文安全）

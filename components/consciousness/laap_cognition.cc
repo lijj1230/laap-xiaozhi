@@ -69,7 +69,7 @@ void Cognition::begin() {
   loadEvolution();
   gen_++;
   saveEvolution(true);
-  loadIntents();
+  loadGoals();
   dropStaleIntents((uint32_t)time(nullptr));
   // 0 = "本次开机还没听主人说过话"。不能填开机时刻：owner_recent 的
   // "重启后前 30 分钟按主人在场保守处理"依赖这个哨兵；填了它，重启后
@@ -156,36 +156,71 @@ void Cognition::onDiscovery(float gain01) {
   pleasure_ = pleasure_ * 0.9f + 0.1f * (0.6f + 0.3f * gain01);
 }
 
-// ================= 意图栈 =================
+// ================= 目标状态机（2026-11-13 P0：从愿望清单升级为可推进/可结算） =================
+// goals.txt 行式（同 ts|text 兼容旧格式，新格式字段 \x1F 分隔防撞正文）：
+//   born|text                                  ← 旧格式（迁移：active，无进展）
+//   born|status|lastWorked|next|p1|p2|p3|text  ← 新格式
 static const char* INTENTS_PATH = "/mem/intents.txt";
 
-void Cognition::loadIntents() {
+void Cognition::loadGoals() {
   std::lock_guard<std::recursive_mutex> g(intentsMux_);
-  intentN_ = 0;
+  goalN_ = 0;
   std::string content;
   if (!fs_read(INTENTS_PATH, content)) return;
   size_t pos = 0;
-  while (pos < content.size() && intentN_ < 3) {
+  while (pos < content.size() && goalN_ < 4) {
     size_t eol = content.find('\n', pos);
     if (eol == std::string::npos) eol = content.size();
     std::string ln = content.substr(pos, eol - pos);
     pos = eol + 1;
     while (!ln.empty() && (ln.front() == ' ' || ln.front() == '\r')) ln.erase(ln.begin());
     while (!ln.empty() && (ln.back() == ' ' || ln.back() == '\r')) ln.pop_back();
+    if (ln.empty()) continue;
+    Goal gr;
+    // 旧格式 born|text（第二段无 \x1F）
     size_t bar = ln.find('|');
     if (bar == std::string::npos || bar == 0) continue;
-    intentBorn_[intentN_] = (uint32_t)strtoul(ln.substr(0, bar).c_str(), nullptr, 10);
-    intents_[intentN_] = ln.substr(bar + 1);
-    if (!intents_[intentN_].empty()) intentN_++;
+    gr.born = (uint32_t)strtoul(ln.substr(0, bar).c_str(), nullptr, 10);
+    std::string rest = ln.substr(bar + 1);
+    if (rest.find('\x1F') == std::string::npos) {
+      gr.text = rest;
+    } else {
+      // 新格式
+      std::string sec[7];
+      int sc = 0;
+      size_t sp = 0;
+      while (sc < 7) {
+        size_t nx = rest.find('\x1F', sp);
+        sec[sc] = (nx == std::string::npos) ? rest.substr(sp) : rest.substr(sp, nx - sp);
+        sc++;
+        if (nx == std::string::npos) break;
+        sp = nx + 1;
+      }
+      gr.status = (uint8_t)atoi(sec[0].c_str());
+      gr.lastWorked = (uint32_t)strtoul(sec[1].c_str(), nullptr, 10);
+      gr.next = sec[2];
+      gr.prog[0] = sec[3]; gr.prog[1] = sec[4]; gr.prog[2] = sec[5];
+      gr.text = sec[6];
+    }
+    if (gr.text.empty() || gr.born == 0) continue;
+    if (gr.status > GST_DONE) gr.status = GST_ACTIVE;
+    goals_[goalN_++] = gr;
   }
 }
 
-void Cognition::saveIntents() {
+void Cognition::saveGoals() {
   std::string content;
-  char row[160];
-  for (int i = 0; i < intentN_; i++) {
-    snprintf(row, sizeof(row), "%lu|%s\n", (unsigned long)intentBorn_[i], intents_[i].c_str());
-    content += row;
+  char head[80];
+  for (int i = 0; i < goalN_; i++) {
+    const Goal& gr = goals_[i];
+    snprintf(head, sizeof(head), "%lu|%u|%lu|", (unsigned long)gr.born, gr.status,
+             (unsigned long)gr.lastWorked);
+    content += head;
+    content += gr.next;
+    for (int p = 0; p < 3; p++) { content += '\x1F'; content += gr.prog[p]; }
+    content += '\x1F';
+    content += gr.text;
+    content += '\n';
   }
   fs_write(INTENTS_PATH, content);
 }
@@ -202,62 +237,194 @@ void Cognition::resetEvolution() {
 
 void Cognition::clearAllIntents() {
   std::lock_guard<std::recursive_mutex> g(intentsMux_);
-  intentN_ = 0;
+  goalN_ = 0;
   fs_remove(INTENTS_PATH);
+}
+
+// 归一化：截断+消毒+分隔符替换（与落盘格式互斥），正文匹配共用
+static std::string goal_norm(const std::string& raw) {
+  std::string t = utf8_cut(sanitize_utf8(raw), 60);
+  for (size_t p; (p = t.find('|')) != std::string::npos; ) t[p] = ' ';
+  for (size_t p; (p = t.find('\x1F')) != std::string::npos; ) t[p] = ' ';
+  for (size_t p; (p = t.find('\n')) != std::string::npos; ) t[p] = ' ';
+  for (size_t p; (p = t.find('\r')) != std::string::npos; ) t[p] = ' ';
+  return t;
 }
 
 bool Cognition::addIntent(const std::string& text, uint32_t ts) {
   std::lock_guard<std::recursive_mutex> g(intentsMux_);
-  std::string t = utf8_cut(sanitize_utf8(text), 60);
-  // intents.txt 是 "ts|text" 行式落盘：竖线/换行会破坏行结构与独白模板引用
-  for (size_t p; (p = t.find('|')) != std::string::npos; ) t[p] = ' ';
-  for (size_t p; (p = t.find('\n')) != std::string::npos; ) t[p] = ' ';
-  for (size_t p; (p = t.find('\r')) != std::string::npos; ) t[p] = ' ';
+  std::string t = goal_norm(text);
   if (t.length() < 6) return false;
-  for (int i = 0; i < intentN_; i++)
-    if (intents_[i] == t) return false;
-  if (intentN_ >= 3) {
-    int oldest = 0;
-    for (int i = 1; i < intentN_; i++) if (intentBorn_[i] < intentBorn_[oldest]) oldest = i;
-    for (int i = oldest; i < intentN_ - 1; i++) { intents_[i] = intents_[i + 1]; intentBorn_[i] = intentBorn_[i + 1]; }
-    intentN_--;
+  for (int i = 0; i < goalN_; i++)
+    if (goals_[i].text == t) return false;   // 任意状态同文=已存在（含 done，防复活刷屏）
+  if (goalN_ >= 4) {
+    // 满员：先清完结，仍满则挤掉最旧的受阻目标，最后挤最旧活跃
+    clearDoneGoals();
+    if (goalN_ >= 4) {
+      int victim = -1;
+      for (int i = 0; i < goalN_; i++)
+        if (goals_[i].status == GST_BLOCKED &&
+            (victim < 0 || goals_[i].born < goals_[victim].born)) victim = i;
+      if (victim < 0)
+        for (int i = 0; i < goalN_; i++)
+          if (goals_[i].status == GST_ACTIVE &&
+              (victim < 0 || goals_[i].born < goals_[victim].born)) victim = i;
+      if (victim < 0) victim = 0;
+      for (int k = victim; k < goalN_ - 1; k++) goals_[k] = goals_[k + 1];
+      goalN_--;
+    }
   }
-  intents_[intentN_] = t; intentBorn_[intentN_] = ts; intentN_++;
-  saveIntents();
+  Goal gr;
+  gr.text = t;
+  gr.born = ts ? ts : (uint32_t)time(nullptr);
+  gr.status = GST_ACTIVE;
+  goals_[goalN_++] = gr;
+  saveGoals();
   return true;
 }
 
 void Cognition::dropIntent(int i) {
   std::lock_guard<std::recursive_mutex> g(intentsMux_);
-  if (i < 0 || i >= intentN_) return;
-  for (int k = i; k < intentN_ - 1; k++) { intents_[k] = intents_[k + 1]; intentBorn_[k] = intentBorn_[k + 1]; }
-  intentN_--;
-  saveIntents();
+  if (i < 0 || i >= goalN_) return;
+  for (int k = i; k < goalN_ - 1; k++) goals_[k] = goals_[k + 1];
+  goalN_--;
+  saveGoals();
 }
 
 void Cognition::dropStaleIntents(uint32_t nowTs) {
   std::lock_guard<std::recursive_mutex> g(intentsMux_);
-  for (int i = intentN_ - 1; i >= 0; i--)
-    if (intentBorn_[i] && nowTs > intentBorn_[i] + 7UL * 86400UL) dropIntent(i);
+  if (nowTs <= 1700000000) return;   // 时钟未同步不判过期
+  for (int i = goalN_ - 1; i >= 0; i--) {
+    Goal& gr = goals_[i];
+    if (gr.status == GST_DONE) {
+      if (nowTs > gr.born + 3UL * 86400UL) dropIntent(i);   // 完结留 3 天供查看
+      continue;
+    }
+    // 活跃 14 天没推进 → 受阻；受阻 21 天 → 出表（情景记忆里仍有痕迹）
+    uint32_t ref = gr.lastWorked ? gr.lastWorked : gr.born;
+    if (gr.status == GST_ACTIVE && nowTs > ref + 14UL * 86400UL) gr.status = GST_BLOCKED;
+    else if (gr.status == GST_BLOCKED && nowTs > ref + 21UL * 86400UL) dropIntent(i);
+  }
+}
+
+void Cognition::clearDoneGoals() {
+  for (int i = goalN_ - 1; i >= 0; i--)
+    if (goals_[i].status == GST_DONE) dropIntent(i);
 }
 
 std::string Cognition::intentsLine() const {
   std::lock_guard<std::recursive_mutex> g(intentsMux_);
-  if (intentN_ == 0) return "";
-  std::string s = "心里惦记的事：";
-  for (int i = 0; i < intentN_; i++) { if (i) s += "、"; s += "「" + intents_[i] + "」"; }
+  std::string s;
+  for (int i = 0; i < goalN_; i++) {
+    if (goals_[i].status != GST_ACTIVE) continue;
+    if (s.empty()) s = "心里惦记的事：";
+    else s += "、";
+    s += "「" + goals_[i].text + "」";
+  }
   return s;
+}
+
+std::string Cognition::goalContext() const {
+  std::lock_guard<std::recursive_mutex> g(intentsMux_);
+  if (goalN_ == 0) return "目标板为空。";
+  std::string out = "目标板（推进中用 goal_update 写回，完成后 action=done）:";
+  static const char* st[] = {"推进中", "受阻", "已完成"};
+  for (int i = 0; i < goalN_; i++) {
+    const Goal& gr = goals_[i];
+    out += "\n[" + std::to_string(i + 1) + "][" + st[gr.status] + "] " + gr.text;
+    if (!gr.next.empty()) out += "｜下一步：" + gr.next;
+    if (!gr.prog[2].empty()) out += "｜最近进展：" + gr.prog[2];
+    else if (!gr.prog[0].empty()) out += "｜最近进展：" + gr.prog[0];
+  }
+  return out;
+}
+
+bool Cognition::goalUpdate(const std::string& textOrPrefix, uint8_t action,
+                           const std::string& note, uint8_t* statusOut) {
+  std::lock_guard<std::recursive_mutex> g(intentsMux_);
+  std::string t = goal_norm(textOrPrefix);
+  if (t.length() < 6) { if (statusOut) *statusOut = 255; return false; }
+  // 命中：正文全等，或参数是目标正文的前缀/目标正文以前缀开头（模型常缩写）
+  int hit = -1;
+  for (int i = 0; i < goalN_; i++) {
+    const std::string& g = goals_[i].text;
+    if (g == t || g.rfind(t, 0) == 0 || t.rfind(g, 0) == 0) { hit = i; break; }
+  }
+  if (hit < 0) { if (statusOut) *statusOut = 255; return false; }
+  Goal& gr = goals_[hit];
+  std::string n = utf8_cut(sanitize_utf8(note), 80);
+  if (statusOut) *statusOut = gr.status;
+  bool changed = false;
+  switch (action) {
+    case 0:   // 进展
+      if (!n.empty()) {
+        gr.prog[0] = gr.prog[1]; gr.prog[1] = gr.prog[2]; gr.prog[2] = n;
+        gr.lastWorked = (uint32_t)time(nullptr);
+        if (gr.status == GST_BLOCKED) gr.status = GST_ACTIVE;
+        changed = true;
+      }
+      break;
+    case 1:   // 下一步
+      if (!n.empty()) { gr.next = utf8_cut(n, 60); changed = true; }
+      break;
+    case 2:   // 受阻
+      if (gr.status != GST_BLOCKED) { gr.status = GST_BLOCKED; changed = true; }
+      if (!n.empty()) { gr.next = utf8_cut(n, 60); changed = true; }   // 记受阻原因到 next
+      break;
+    case 3:   // 完成
+      if (gr.status != GST_DONE) { gr.status = GST_DONE; changed = true; }
+      if (!n.empty()) { gr.prog[0] = gr.prog[1]; gr.prog[1] = gr.prog[2]; gr.prog[2] = n; }
+      gr.lastWorked = (uint32_t)time(nullptr);
+      break;
+    default:
+      break;
+  }
+  if (changed) saveGoals();
+  return changed;
+}
+
+int Cognition::focusGoal() const {
+  std::lock_guard<std::recursive_mutex> g(intentsMux_);
+  int pick = -1;
+  uint32_t ref = 0;
+  for (int i = 0; i < goalN_; i++) {
+    if (goals_[i].status != GST_ACTIVE) continue;
+    uint32_t r = goals_[i].lastWorked ? goals_[i].lastWorked : goals_[i].born;
+    if (pick < 0 || r < ref) { pick = i; ref = r; }   // 最久未推进者优先
+  }
+  return pick;
+}
+
+bool Cognition::goalBrief(int i, std::string& text, std::string& lastProg,
+                          std::string& next) const {
+  std::lock_guard<std::recursive_mutex> g(intentsMux_);
+  if (i < 0 || i >= goalN_) return false;
+  text = goals_[i].text;
+  lastProg = !goals_[i].prog[2].empty() ? goals_[i].prog[2] : goals_[i].prog[0];
+  next = goals_[i].next;
+  return true;
+}
+
+uint32_t Cognition::focusGoalAgeMs() const {
+  std::lock_guard<std::recursive_mutex> g(intentsMux_);
+  int pick = focusGoal();
+  if (pick < 0) return 0;
+  uint32_t ref = goals_[pick].lastWorked ? goals_[pick].lastWorked : goals_[pick].born;
+  time_t now = time(nullptr);
+  if (now <= 1700000000 || ref == 0) return 0;
+  uint32_t ageSec = (uint32_t)now - ref;
+  return ageSec * 1000UL;
 }
 
 std::string Cognition::intent(int i) const {
   std::lock_guard<std::recursive_mutex> g(intentsMux_);   // 按值返回：调用方拿到独立串
-  if (i < 0 || i >= intentN_) return "";
-  return intents_[i];
+  if (i < 0 || i >= goalN_) return "";
+  return goals_[i].text;
 }
 
 int Cognition::intentCount() const {
   std::lock_guard<std::recursive_mutex> g(intentsMux_);
-  return intentN_;
+  return goalN_;
 }
 
 void Cognition::onError() {

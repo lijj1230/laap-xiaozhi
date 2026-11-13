@@ -273,6 +273,8 @@ static esp_err_t h_prompt(httpd_req_t* req) {
   if (!rl.empty()) out += (out.empty() ? "" : "\n") + rl;
   std::string it = laap::mind.intentsLine();
   if (!it.empty()) out += (out.empty() ? "" : "\n") + it;
+  std::string gb = laap::mind.goalContext();   // 目标板全量（P0：状态/进展/下一步）
+  if (!gb.empty()) out += (out.empty() ? "" : "\n") + gb;
   return send_json(req, json_str_field(out));
 }
 

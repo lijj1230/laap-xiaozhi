@@ -228,6 +228,46 @@ std::string life_add_intent(const std::string& text) {
   return "已登记目标：「" + t + "」";
 }
 
+// ---- 目标推进闭环（P0）：goal_context/goal_update MCP 后端 ----
+// 协议任务上下文安全：goalContext/goalUpdate 自带 intentsMux；update 只动目标文件
+// （不入队），与心跳的目标变更互斥由同一把锁保证
+
+// 会话事后账（P0）：knock_and_pend 成功时记录"这次自主会话围绕哪条目标、哪种链"；
+// 云端回复落账（drain kind1）时按意图类校验是否写了 goal_update——写了=推进成功
+// （信任+愉悦），没写=空转（信任微降、情景记忆留痕）。写者：心跳（knock/drain）+
+// 协议任务（goal_update 置位），用独立小锁串行化
+static int s_sessionGoal = -1;       // 本会话围绕的目标下标；-1=非目标会话
+static bool s_sessionIsWork = false; // true=目标工作链（要求 goal_update 写回）
+static bool s_sessionWrote = false;  // 本会话内已见 goal_update 调用
+static std::mutex s_sessMux;
+
+void life_note_goal_update_seen() {
+  std::lock_guard<std::mutex> g(s_sessMux);
+  s_sessionWrote = true;
+}
+
+std::string life_goal_context() {
+  return mind.goalContext();
+}
+
+bool life_goal_update(const std::string& textOrPrefix, uint8_t action,
+                      const std::string& note, uint8_t* statusOut) {
+  bool ok = mind.goalUpdate(textOrPrefix, action, note, statusOut);
+  if (ok) life_note_goal_update_seen();
+  return ok;
+}
+
+// 外部（面板/调试）声明"围绕第 idx 个目标"建立会话账
+bool life_goal_take(uint8_t idx) {
+  std::string t = mind.intent((int)idx);
+  if (t.empty()) return false;
+  std::lock_guard<std::mutex> g(s_sessMux);
+  s_sessionGoal = (int)idx;
+  s_sessionIsWork = true;
+  s_sessionWrote = false;
+  return true;
+}
+
 // ---- 晨间反思（MCP night_review_* 后端）----
 std::string life_review_context(int lastN) {
   // 素材拼接在协议任务上下文（与 recall 同模式）：整文件读前做堆门禁。
@@ -294,7 +334,6 @@ static bool inject_say(const std::string& deviceSay) {
     return false;
   if (!s_hostSay(json_escape(deviceSay))) return false;
   s_lastInjectMs = nowMs;   // 刷新注入时刻（表达链冷却基准）
-  mind.onExpressed(true);                    // 表达完成（云侧成败设备不可见）
   // 云回复稍后经 A 通道（sentence_start/stop）落账——这里清"本轮已记账"名额，
   // 否则上一轮对话留下的 flag 会把自发说话的回复挡掉。命令文本本身不记（正文才是它说的话）
   {
@@ -389,40 +428,84 @@ static void try_express(bool forced, const char* trigger) {
 }
 
 // ============================================================
-// 独白链：需求/意图驱动 → 注入出题指令（云 persona 有搜索，自己查）
+// 独白链（2026-11-13 定案：静默化）——想/整理只在意识内核留记录，不出声。
+// 好奇/表达欲换成一次"内省"：选目标、定下一步、整理念头，全部落目标板/记忆。
+// 开口说话只属于主动表达（try_express）与意图提醒。
 // ============================================================
 static bool try_monologue(bool force) {
-  (void)force;   // 诊断直通保留语义位；当前唯一调用方走 false
+  (void)force;
   if (host_busy()) return false;
-  if (owner_recent(5 * 60000UL)) return false;   // 主人活跃期（含问答间隙）：不独白
-  // 意图驱动：隔一轮把第一号目标当作出题方向
-  static uint8_t s_monoSeq = 0;
-  bool wantIntent = mind.intentCount() > 0 && (s_monoSeq & 1);
-  std::string goal = wantIntent && mind.intentCount() > 0 ? mind.intent(0) : "";
-
-  // 容量：意图模板峰值 ~300B（意图 60B + 时段 12B + 中文模板 ~200B + 心声前缀）
-  char pend[640];
-  std::string slot = time_slot_cn();
-  if (wantIntent) {
-    snprintf(pend, sizeof(pend),
-             "【心声】这不是主人说话。你心里一直惦记着一个目标：「%s」。"
-             "请以你自己的第一人称念叨 1~3 句：围绕这个目标想想想到了什么、还想知道什么。"
-             "需要资料可以联网查。现在是%s。",
-             goal.c_str(), slot.c_str());
+  if (owner_recent(5 * 60000UL)) return false;   // 主人活跃期：不内省（内省也省了）
+  static uint32_t s_lastIntraMs = 0;
+  uint32_t nowMs = (uint32_t)(esp_timer_get_time() / 1000LL);
+  if (s_lastIntraMs != 0 && nowMs - s_lastIntraMs < 10 * 60000UL) return false;   // ≥10 分钟一次
+  // 有活跃目标：做一次设备侧魂会（纯本地，无 TTS、无云端调用）
+  int gi = mind.focusGoal();
+  if (gi >= 0) {
+    std::string text, prog, next;
+    mind.goalBrief(gi, text, prog, next);
+    if (next.empty()) {
+      // 没定下一步：按目标性质生成一个默认动作并写回
+      next = "联网搜一条与「" + utf8_cut(text, 20) + "」相关的最新信息";
+      uint8_t st;
+      mind.goalUpdate(text, 1, next, &st);
+    }
+    memory.logEvent("event", "【内省】目标「" + utf8_cut(text, 30) + "」下一步：" +
+                                 utf8_cut(next, 50));
+    ESP_LOGI(TAG, "静默魂会：目标[%d]「%s」下一步=%s", gi + 1, text.c_str(), next.c_str());
   } else {
-    snprintf(pend, sizeof(pend),
-             "【心声】这不是主人说话。你独处了一阵，好奇心和表达欲上来了。"
-             "请以你自己的第一人称自言自语 1~3 句：想到什么说什么，可以联网查点新东西再念叨。"
-             "现在是%s，主人不在身边。",
-             slot.c_str());
+    // 无目标：好奇满足走"发现"（novelty 回路），表达欲自然衰减，不出声
+    memory.logEvent("event", "【内省】独处一阵，整理了念头；暂时没有惦记的目标。");
+    mind.onMonologue();
+    ESP_LOGI(TAG, "静默内省（无目标）");
   }
-  ESP_LOGI(TAG, "独白心声挂起%s", wantIntent ? "（意图驱动）" : "");
-  if (!knock_and_pend(sanitize_utf8(utf8_cut(pend, sizeof(pend) - 1)))) {
-    ESP_LOGI(TAG, "独白敲门未送出（冷却/宿主占用/离线）");
-    return false;
-  }
-  s_monoSeq++;   // 经云出声才算推进节拍（目标结算由云/主人后续完成）
+  s_lastIntraMs = nowMs;
   return true;
+}
+
+// ============================================================
+// 魂会（P1）：静默窗结束后的清晨，设备挑一个目标，经敲窗让云 LLM 做"一步推进"。
+// 与独白不同：这是**主动的目标工作链**——pending 契约要求 recall 上次进展 →
+// 检索/思考一步 → goal_update 写回 → 一句小结。写回与否在会话末结算（信任/愉悦反馈）。
+// ============================================================
+static void try_soulmeet(uint32_t nowMs) {
+  static int32_t s_smDay = -1;
+  static uint32_t s_lastSmMs = 0;
+  if (host_busy() || in_quiet_window()) return;
+  if (owner_recent(10 * 60000UL)) return;            // 主人 10 分钟内还在：不打扰
+  if (s_lastSmMs != 0 && nowMs - s_lastSmMs < 4UL * 3600000UL) return;   // ≥4 小时一次
+  int gi = mind.focusGoal();
+  if (gi < 0) return;                                 // 没有活跃目标不魂会
+  // 时段闸：8-22 点（避免清晨与晨间整理撞车、深夜打扰）
+  if (!time_ok()) return;
+  time_t nowT = time(nullptr);
+  struct tm tv;
+  localtime_r(&nowT, &tv);
+  if (tv.tm_hour < 8 || tv.tm_hour >= 22) return;
+  if (s_smDay == tv.tm_yday && nowMs - s_lastSmMs < 4UL * 3600000UL) return;
+
+  std::string text, prog, next;
+  mind.goalBrief(gi, text, prog, next);
+  char pend[640];
+  snprintf(pend, sizeof(pend),
+           "【魂会】这不是主人说话。现在做一次目标推进，围绕目标「%s」：%s%s"
+           "请依次：①用 consciousness.recall 查与它相关的记忆（如有进展先看上次做到哪）；"
+           "②用 self.web_search 查一条最新的相关信息（若目标不依赖网络可跳过）；"
+           "③用 consciousness.goal_update 把这次的关键进展或下一步写回（goal 参数填"
+           "「%s」的正文，action=progress/next/blocked/done 之一，note 一句话）；"
+           "④最后用一两句话小结。目标已完成的直接 action=done。禁止寒暄。",
+           text.c_str(),
+           prog.empty() ? "" : "上次进展：", prog.c_str(),
+           utf8_cut(text, 20).c_str());
+  if (knock_and_pend(sanitize_utf8(utf8_cut(pend, sizeof(pend) - 1)))) {
+    std::lock_guard<std::mutex> g(s_sessMux);
+    s_sessionGoal = gi;
+    s_sessionIsWork = true;
+    s_sessionWrote = false;
+    s_smDay = tv.tm_yday;
+    s_lastSmMs = nowMs;
+    ESP_LOGI(TAG, "魂会挂起（目标[%d]「%s」）", gi + 1, text.c_str());
+  }
 }
 
 // ============================================================
@@ -472,6 +555,29 @@ static void drain_notes() {
     case 1:   // 云端回复
       memory.logEvent("aris", text);
       s_pendingSay.clear();   // 心声已送达（本轮回复就是它说的）
+      // 目标工作链结算：看这次会话有没有真的写回 goal_update（P0 闭环）
+      {
+        std::lock_guard<std::mutex> g(s_sessMux);
+        if (s_sessionIsWork && s_sessionGoal >= 0) {
+          std::string gtext, prog, next;
+          if (mind.goalBrief(s_sessionGoal, gtext, prog, next)) {
+            if (s_sessionWrote) {
+              memory.logEvent("event", "【目标推进】「" + utf8_cut(gtext, 30) + "」本次会话已写回进展。");
+              mind.trustUpdate(1, 0);
+              mind.onDiscovery(0.4f);       // 推进目标=发现新知（好奇满足）
+              ESP_LOGI(TAG, "目标推进结算：[%d]「%s」已写回", s_sessionGoal + 1, gtext.c_str());
+            } else {
+              memory.logEvent("event", "【目标空转】「" + utf8_cut(gtext, 30) +
+                                           "」本次会话未写回进展（教训：下次先查上次记录再动手）。");
+              mind.trustUpdate(0, 1);
+              ESP_LOGI(TAG, "目标推进结算：[%d]「%s」未写回（空转）", s_sessionGoal + 1, gtext.c_str());
+            }
+          }
+          s_sessionGoal = -1;
+          s_sessionIsWork = false;
+        }
+        s_sessionWrote = false;   // 任何普通回复都消费掉写回标记（防串到无关会话）
+      }
       if (s_lastUserLen) {
         mind.evolveAfterChat((int)s_lastUserLen);
         mind.trustUpdate(1, 0);
@@ -604,9 +710,9 @@ static void life_task(void*) {
         s_sawUserSinceExp = false;
       }
     }
-    // ---- 表达：dominance 过阈值（经云出声）----
+    // ---- 表达：dominance 过阈值（经云出声）——唯一的"自发声"通道 ----
     if (mind.dominance() >= 0.55f) try_express(false, "tick");
-    // ---- 独白：静默期后按间隔，心里有驱动才开口 ----
+    // ---- 内省（原独白静默化）：想/整理只在内核留记录，不出声 ----
     if (cfg.idleEveryMin > 0 && !host_busy() && !in_quiet_window()) {
       uint32_t idleGap = (idledOnce ? cfg.idleEveryMin : cfg.idleSilenceMin) * 60000UL;
       bool needDriven = mind.intentCount() > 0 ||
@@ -621,6 +727,8 @@ static void life_task(void*) {
         }
       }
     }
+    // ---- 魂会（P1）：设备挑一个目标，敲窗让云 LLM 做一步推进并写回 ----
+    try_soulmeet(nowMs);
     // ---- 意图提醒：对话结束后（主人安静下来）心里有惦记的事就自然提一句 ----
     // 边沿（忙→闲）只负责"武装"；真正开口要等主人安静 ≥3 分钟 + 宿主空闲——
     // 否则会在问答/教学的间隙抢话（2026-10-11 实测：开机后首轮教学答完 10 秒
@@ -643,22 +751,37 @@ static void life_task(void*) {
       // 且云端对这种模板会收敛成同一句空话——实测与白天条目几乎逐字重复）
       if (s_remindArmed && !busyNow && mind.intentCount() > 0 && !in_quiet_window() &&
           !owner_recent(8 * 60000UL)) {
-        int idx = s_remindSeq % mind.intentCount();
-        std::string idea = mind.intent(idx);
-        if (idea.empty()) {
-          s_remindArmed = false;   // 目标已过期/被删：等下一轮对话重新武装
+        // P1 目标轮转：优先"最久未推进"的活跃目标（focusGoal），提醒过后由
+        // heartbeat 把 lastWorked 刷新？——不刷新；提醒只是念到，不算推进。
+        // 轮转用 s_remindSeq 在活跃目标里取模，避免永远只提第一条。
+        int activeN = 0;
+        int activeIdx[4];
+        for (int i = 0; i < mind.intentCount() && activeN < 4; i++) {
+          std::string t = mind.intent(i);
+          if (!t.empty()) activeIdx[activeN++] = i;
+        }
+        if (activeN == 0) {
+          s_remindArmed = false;
         } else {
-          char pend[640];
-          snprintf(pend, sizeof(pend),
-                   "【心声】主人安静了一会儿，还在附近。你一直惦记着：「%s」。"
-                   "开口第一句必须提到这件事（例如「我还惦记着…」），再说一两句你的想法；"
-                   "禁止说「休息了一会儿」「发了会儿呆」「看看周围」这类空话；不要连问多个问题。",
-                   idea.c_str());
-          if (knock_and_pend(sanitize_utf8(utf8_cut(pend, sizeof(pend) - 1)))) {
-            s_remindSeq++;
-            s_lastRemindMs = nowMs;
-            s_remindArmed = false;
-            ESP_LOGI(TAG, "意图提醒挂起（第 %d/%d 件）", idx + 1, mind.intentCount());
+          int gi = activeIdx[s_remindSeq % activeN];
+          std::string idea = mind.intent(gi);
+          std::string prog, next;
+          mind.goalBrief(gi, idea, prog, next);
+          if (idea.empty()) {
+            s_remindArmed = false;   // 目标已过期/被删：等下一轮对话重新武装
+          } else {
+            char pend[640];
+            snprintf(pend, sizeof(pend),
+                     "【心声】主人安静了一会儿，还在附近。你一直惦记着：「%s」。"
+                     "开口第一句必须提到这件事（例如「我还惦记着…」），再说一两句你的想法；"
+                     "禁止说「休息了一会儿」「发了会儿呆」「看看周围」这类空话；不要连问多个问题。",
+                     idea.c_str());
+            if (knock_and_pend(sanitize_utf8(utf8_cut(pend, sizeof(pend) - 1)))) {
+              s_remindSeq++;
+              s_lastRemindMs = nowMs;
+              s_remindArmed = false;
+              ESP_LOGI(TAG, "意图提醒挂起（目标[%d]）", gi + 1);
+            }
           }
         }
       }
@@ -673,11 +796,13 @@ static void life_task(void*) {
       localtime_r(&nowT, &tv);
       if (tv.tm_hour >= 6 && tv.tm_hour < 8 && s_reviewDay != tv.tm_yday) {
         if (knock_and_pend(
-                "【心声】这不是主人说话。天刚亮，你刚从梦里醒来。请整理自己的记忆："
-                "先调 consciousness.night_review_context 看最近的记忆，再用 "
-                "consciousness.night_review_apply 提交——删掉重复无价值的、把情绪标签改准、"
-                "抽出关于主人的偏好承诺边界、写不超过 60 字的自我总结。整理完像刚睡醒一样"
-                "小声说一句感想，不超过 20 字。"))
+                "【心声】这不是主人说话。天刚亮，你刚从梦里醒来（收魂时刻）。请做两件事。"
+                "第一，整理自己的记忆：先调 consciousness.night_review_context 看最近的记忆，"
+                "再用 consciousness.night_review_apply 提交——删掉重复无价值的、把情绪标签改准、"
+                "抽出关于主人的偏好承诺边界、写不超过 60 字的自我总结。"
+                "第二，核对目标：调 consciousness.goal_context 看目标板，把明显完成的目标用 "
+                "consciousness.goal_update（action=done）结算，久未推进的标 action=blocked "
+                "并写明卡在哪。整理完像刚睡醒一样小声说一句感想，不超过 20 字。"))
           s_reviewDay = tv.tm_yday;   // 敲门成功才算触发
       }
     }
@@ -719,6 +844,10 @@ static void life_task(void*) {
         if (!rl.empty()) snap += ",\"rules\":\"" + json_escape(rl) + "\"";
         std::string it = intentsNow;
         if (!it.empty()) snap += ",\"intents\":\"" + json_escape(it) + "\"";
+        // 目标板（P0）：含状态/最近进展/下一步——云端回答"你在忙什么/目标进展"
+        // 的依据，也是 goal_context 的轻量镜像（全量板走 goal_context 工具）
+        std::string gb = mind.goalContext();
+        if (!gb.empty()) snap += ",\"goal_board\":\"" + json_escape(utf8_cut(gb, 600)) + "\"";
         // C1 全局广播：预期落空等显著事件 30 分钟内的"此刻占据注意"——
         // 原版经系统提示词注入；MCP-first 后并入快照（否则写了没人读，断供）
         std::string bc = mind.broadcastLine();

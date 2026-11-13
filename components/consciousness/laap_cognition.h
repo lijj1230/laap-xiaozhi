@@ -68,15 +68,33 @@ public:
   std::string expectLine() const;
   void noteSurprise(float s01);
 
-  // ---- 意图栈（PIANO goals） ----
-  bool addIntent(const std::string& text, uint32_t ts);
+  // ---- 目标栈（PIANO goals → 目标状态机，2026-11-13 P0）----
+  // 目标不再只是字符串：状态（推进中/受阻/完成）+ 最近推进 + 下一步 + 进展环。
+  // 推进闭环 = add_intent 登记 → goal_context 查 → 执行一步 → goal_update 写回。
+  enum : uint8_t { GST_ACTIVE = 0, GST_BLOCKED = 1, GST_DONE = 2 };
+  struct Goal {
+    std::string text;           // 正文 ≤60B（引号/反斜杠已消毒，行式解析安全）
+    uint32_t born = 0;          // 登记时刻（wall 秒）
+    uint8_t status = GST_ACTIVE;
+    uint32_t lastWorked = 0;    // 最近写回时刻（0=从未推进）
+    std::string next;           // 下一步 ≤60B
+    std::string prog[3];        // 进展环 ≤80B（prog[0] 最旧）
+  };
+  bool addIntent(const std::string& text, uint32_t ts);   // 登记（active；同文任意状态=拒）
   void dropIntent(int i);
-  void dropStaleIntents(uint32_t nowTs);
+  void dropStaleIntents(uint32_t nowTs);   // active>14 天→受阻；受阻>21 天→移除；done>3 天→移除
+  void clearDoneGoals();                   // 完结目标出表（情景记忆已留痕）
   void clearAllIntents();
   void resetEvolution();
-  std::string intentsLine() const;
-  // 目标表会跨任务读：心跳写（drain addIntent/dropStale）＋协议任务 recall、
-  // httpd 面板 /api/prompt 读。std::string 无锁并发=堆损坏，统一走锁+按值返回。
+  std::string intentsLine() const;         // 仅推进中（面板/persona 行，兼容旧格式）
+  std::string goalContext() const;         // MCP goal_context：全量目标板
+  // 写回：action 0=进展 1=下一步 2=受阻 3=完成；命中=正文全等或互为包含；statusOut 回填终态
+  bool goalUpdate(const std::string& textOrPrefix, uint8_t action,
+                  const std::string& note, uint8_t* statusOut = nullptr);
+  int focusGoal() const;                   // 活跃目标里最久未推进的下标（魂会/表达优先级）
+  bool goalBrief(int i, std::string& text, std::string& lastProg, std::string& next) const;
+  uint32_t focusGoalAgeMs() const;         // 最久未推进活跃目标的滞留时长（0=无目标或时钟未同步）
+  // 目标表跨任务读写（心跳/协议任务/httpd）：统一走锁 + 按值返回
   std::string intent(int i) const;
   int intentCount() const;
   void onError();
@@ -135,12 +153,11 @@ private:
   uint32_t lastEvoSaveCycle_ = 0;
   std::string cloudMood_;        // 最近一条云情绪（D 通道；白名单 token）
   uint32_t cloudMoodMs_ = 0;
-  std::string intents_[3];
-  uint32_t intentBorn_[3] = {0, 0, 0};
-  int intentN_ = 0;
+  Goal goals_[4];
+  int goalN_ = 0;
   mutable std::recursive_mutex intentsMux_;   // addIntent→dropIntent 等内部再入
-  void loadIntents();
-  void saveIntents();
+  void loadGoals();                        // 装载 + 旧 /mem/intents.txt 一次性迁移
+  void saveGoals();                        // 调用方持锁
   bool loadEvolution();
 };
 
