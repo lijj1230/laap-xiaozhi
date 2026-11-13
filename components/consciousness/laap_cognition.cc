@@ -212,7 +212,18 @@ void Cognition::saveGoals() {
   std::string content;
   char head[80];
   for (int i = 0; i < goalN_; i++) {
-    const Goal& gr = goals_[i];
+    Goal gr = goals_[i];
+    // 落盘前的格式防线：next/prog 必须无 \x1F 与换行（goal_norm 已挡新写入，
+    // 这里兜底旧数据/迁移数据——一旦漏网，loadGoals 的分段解析会整体错位）
+    auto strip = [](std::string& v) {
+      for (size_t p; (p = v.find('\x1F')) != std::string::npos; ) v[p] = ' ';
+      for (size_t p; (p = v.find('\n')) != std::string::npos; ) v[p] = ' ';
+      for (size_t p; (p = v.find('\r')) != std::string::npos; ) v[p] = ' ';
+      for (size_t p; (p = v.find('|')) != std::string::npos; ) v[p] = ' ';
+    };
+    strip(gr.next);
+    for (int p = 0; p < 3; p++) strip(gr.prog[p]);
+    strip(gr.text);
     snprintf(head, sizeof(head), "%lu|%u|%lu|", (unsigned long)gr.born, gr.status,
              (unsigned long)gr.lastWorked);
     content += head;
@@ -344,16 +355,21 @@ bool Cognition::goalUpdate(const std::string& textOrPrefix, uint8_t action,
   std::lock_guard<std::recursive_mutex> g(intentsMux_);
   std::string t = goal_norm(textOrPrefix);
   if (t.length() < 6) { if (statusOut) *statusOut = 255; return false; }
-  // 命中：正文全等，或参数是目标正文的前缀/目标正文以前缀开头（模型常缩写）
+  // 命中：正文全等 > 参数是某目标正文的前缀。取最长命中（两条目标互为前缀时，
+  // 短的那条会吞掉长目标的更新——按最长匹配定向到准确目标）
   int hit = -1;
+  size_t hitLen = 0;
   for (int i = 0; i < goalN_; i++) {
     const std::string& g = goals_[i].text;
-    if (g == t || g.rfind(t, 0) == 0 || t.rfind(g, 0) == 0) { hit = i; break; }
+    if (g == t) { hit = i; break; }   // 全等立即停（最高优先）
+    if (g.size() > t.size() && g.rfind(t, 0) == 0 && g.size() > hitLen) {
+      hit = i;
+      hitLen = g.size();
+    }
   }
   if (hit < 0) { if (statusOut) *statusOut = 255; return false; }
   Goal& gr = goals_[hit];
   std::string n = utf8_cut(sanitize_utf8(note), 80);
-  if (statusOut) *statusOut = gr.status;
   bool changed = false;
   switch (action) {
     case 0:   // 进展
@@ -374,12 +390,14 @@ bool Cognition::goalUpdate(const std::string& textOrPrefix, uint8_t action,
     case 3:   // 完成
       if (gr.status != GST_DONE) { gr.status = GST_DONE; changed = true; }
       if (!n.empty()) { gr.prog[0] = gr.prog[1]; gr.prog[1] = gr.prog[2]; gr.prog[2] = n; }
+      gr.next.clear();   // 已完成的目标不再挂"下一步"（目标板不显示陈旧计划）
       gr.lastWorked = (uint32_t)time(nullptr);
       break;
     default:
       break;
   }
   if (changed) saveGoals();
+  if (statusOut) *statusOut = changed ? gr.status : 255;   // 回填**写后**状态；无变化=255
   return changed;
 }
 
@@ -393,6 +411,26 @@ int Cognition::focusGoal() const {
     if (pick < 0 || r < ref) { pick = i; ref = r; }   // 最久未推进者优先
   }
   return pick;
+}
+
+int Cognition::activeGoalAt(int slot, int maxSlots) const {
+  std::lock_guard<std::recursive_mutex> g(intentsMux_);
+  (void)maxSlots;
+  int n = 0;
+  for (int i = 0; i < goalN_; i++) {
+    if (goals_[i].status != GST_ACTIVE) continue;
+    if (n == slot) return i;
+    n++;
+  }
+  return -1;
+}
+
+int Cognition::activeGoalCount() const {
+  std::lock_guard<std::recursive_mutex> g(intentsMux_);
+  int n = 0;
+  for (int i = 0; i < goalN_; i++)
+    if (goals_[i].status == GST_ACTIVE) n++;
+  return n;
 }
 
 bool Cognition::goalBrief(int i, std::string& text, std::string& lastProg,
@@ -413,7 +451,8 @@ uint32_t Cognition::focusGoalAgeMs() const {
   time_t now = time(nullptr);
   if (now <= 1700000000 || ref == 0) return 0;
   uint32_t ageSec = (uint32_t)now - ref;
-  return ageSec * 1000UL;
+  // 秒→毫秒在 32 位 uint32 上 49.7 天回绕；年龄只需要秒级精度，直接换算分钟存 ms 会溢出
+  return ageSec > 4294967UL ? 0xFFFFFFFFUL : ageSec * 1000UL;
 }
 
 std::string Cognition::intent(int i) const {

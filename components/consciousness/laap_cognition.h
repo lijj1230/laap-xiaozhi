@@ -92,6 +92,8 @@ public:
   bool goalUpdate(const std::string& textOrPrefix, uint8_t action,
                   const std::string& note, uint8_t* statusOut = nullptr);
   int focusGoal() const;                   // 活跃目标里最久未推进的下标（魂会/表达优先级）
+  int activeGoalAt(int slot, int maxSlots) const;  // 第 slot 个活跃目标的下标（-1=越界）
+  int activeGoalCount() const;             // 活跃目标数（提醒轮转用）
   bool goalBrief(int i, std::string& text, std::string& lastProg, std::string& next) const;
   uint32_t focusGoalAgeMs() const;         // 最久未推进活跃目标的滞留时长（0=无目标或时钟未同步）
   // 目标表跨任务读写（心跳/协议任务/httpd）：统一走锁 + 按值返回

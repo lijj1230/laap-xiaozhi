@@ -445,19 +445,23 @@ static bool try_monologue(bool force) {
     std::string text, prog, next;
     mind.goalBrief(gi, text, prog, next);
     if (next.empty()) {
-      // 没定下一步：按目标性质生成一个默认动作并写回
+      // 没定下一步：按目标性质生成一个默认动作并写回（只发生一次，写后 next 非空）
       next = "联网搜一条与「" + utf8_cut(text, 20) + "」相关的最新信息";
       uint8_t st;
       mind.goalUpdate(text, 1, next, &st);
+      memory.logEvent("event", "【内省】目标「" + utf8_cut(text, 30) + "」下一步：" +
+                                   utf8_cut(next, 50));
+      ESP_LOGI(TAG, "静默魂会：目标[%d]「%s」下一步=%s", gi + 1, text.c_str(), next.c_str());
+    } else {
+      // 已有下一步：不再重复留痕（同一条【内省】每 10 分钟刷一遍=记忆灌水），
+      // 推进由真魂会（try_soulmeet）完成
+      ESP_LOGD(TAG, "内省跳过：目标[%d]已有下一步", gi + 1);
     }
-    memory.logEvent("event", "【内省】目标「" + utf8_cut(text, 30) + "」下一步：" +
-                                 utf8_cut(next, 50));
-    ESP_LOGI(TAG, "静默魂会：目标[%d]「%s」下一步=%s", gi + 1, text.c_str(), next.c_str());
   } else {
-    // 无目标：好奇满足走"发现"（novelty 回路），表达欲自然衰减，不出声
-    memory.logEvent("event", "【内省】独处一阵，整理了念头；暂时没有惦记的目标。");
+    // 无目标：好奇满足走"发现"回路，表达欲自然衰减，不出声。
+    // 不留痕：无目标状态下每 10 分钟一条【内省】只会灌满情景记忆（审计 2026-11-13）
     mind.onMonologue();
-    ESP_LOGI(TAG, "静默内省（无目标）");
+    ESP_LOGI(TAG, "静默内省（无目标，不留痕）");
   }
   s_lastIntraMs = nowMs;
   return true;
@@ -468,6 +472,7 @@ static bool try_monologue(bool force) {
 // 与独白不同：这是**主动的目标工作链**——pending 契约要求 recall 上次进展 →
 // 检索/思考一步 → goal_update 写回 → 一句小结。写回与否在会话末结算（信任/愉悦反馈）。
 // ============================================================
+static bool s_smIdleSettle = false;   // 结算回填 try_soulmeet 的静态（同任务，无竞争）
 static void try_soulmeet(uint32_t nowMs) {
   static int32_t s_smDay = -1;
   static uint32_t s_lastSmMs = 0;
@@ -482,12 +487,13 @@ static void try_soulmeet(uint32_t nowMs) {
   struct tm tv;
   localtime_r(&nowT, &tv);
   if (tv.tm_hour < 8 || tv.tm_hour >= 22) return;
-  if (s_smDay == tv.tm_yday && nowMs - s_lastSmMs < 4UL * 3600000UL) return;
+  (void)s_smDay;   // 间隔闸已由 s_lastSmMs 承担；s_smDay 保留诊断位
 
+  // 上次空转的教训进契约（Reflexion）：免得同一目标连续两次都只寒暄
   std::string text, prog, next;
   mind.goalBrief(gi, text, prog, next);
-  char pend[640];
-  snprintf(pend, sizeof(pend),
+  char pend[768];
+  int w = snprintf(pend, sizeof(pend),
            "【魂会】这不是主人说话。现在做一次目标推进，围绕目标「%s」：%s%s"
            "请依次：①用 consciousness.recall 查与它相关的记忆（如有进展先看上次做到哪）；"
            "②用 self.web_search 查一条最新的相关信息（若目标不依赖网络可跳过）；"
@@ -497,13 +503,19 @@ static void try_soulmeet(uint32_t nowMs) {
            text.c_str(),
            prog.empty() ? "" : "上次进展：", prog.c_str(),
            utf8_cut(text, 20).c_str());
-  if (knock_and_pend(sanitize_utf8(utf8_cut(pend, sizeof(pend) - 1)))) {
+  if (s_smIdleSettle) {   // 上一次魂会空转：显式警告（结算回填，同任务无锁）
+    w += snprintf(pend + w, sizeof(pend) - (size_t)w,
+                  "注意：上一次你没有写回，这次 goal_update 是硬性要求。");
+  }
+  if (w > 0 && w < (int)sizeof(pend) &&
+      knock_and_pend(sanitize_utf8(utf8_cut(pend, (size_t)w)))) {
     std::lock_guard<std::mutex> g(s_sessMux);
     s_sessionGoal = gi;
     s_sessionIsWork = true;
     s_sessionWrote = false;
     s_smDay = tv.tm_yday;
     s_lastSmMs = nowMs;
+    s_smIdleSettle = false;   // 新一轮：清掉教训位（结算时按结果回填）
     ESP_LOGI(TAG, "魂会挂起（目标[%d]「%s」）", gi + 1, text.c_str());
   }
 }
@@ -540,13 +552,22 @@ static void drain_notes() {
       s_notes.pop_front();
     }
     switch (kind) {
-    case 0:   // 主人说了话（A 通道 stt / B 通道 MCP log_turn 转发）
+    case 0:   // 主人说了话（A 通道 stt / B 通道 log_turn 转发）
       mind.onUserInteraction();
       skills.hit(text);
       memory.logEvent("user", text);
       s_sawUserSinceExp = true;
       s_lastUserLen = text.size();
       s_pendingSay.clear();   // 主人抢了话头：心声不必再送
+      // 主人插话会吞掉魂会/心声的回复——取消工作链账，不按"空转"误惩罚
+      // （审计 2026-11-13：否则主人一句"你在干嘛"就会给目标记一次莫须有的失败）
+      {
+        std::lock_guard<std::mutex> g(s_sessMux);
+        s_sessionGoal = -1;
+        s_sessionIsWork = false;
+        s_sessionWrote = false;
+        s_smIdleSettle = false;
+      }
       if (uint8_t ec2 = expect_from_user_text(text)) {
         mind.setExpectation(ec2);   // R3：告别/归来承诺 → 立预期
         ESP_LOGI(TAG, "R3 预期武装：%s", ec2 == Cognition::EXP_OWNER_COME ? "主人会来" : "主人不会来");
@@ -555,28 +576,39 @@ static void drain_notes() {
     case 1:   // 云端回复
       memory.logEvent("aris", text);
       s_pendingSay.clear();   // 心声已送达（本轮回复就是它说的）
-      // 目标工作链结算：看这次会话有没有真的写回 goal_update（P0 闭环）
+      // 目标工作链结算：看这次会话有没有真的写回 goal_update（P0 闭环）。
+      // 先在锁内快照会话账并清账，锁外再结算——锁序必须是 sess→intents（goal_update
+      // 侧是 intents 释放后才拿 sess），锁内调 mind.goalBrief 会形成 ABBA 死锁
       {
-        std::lock_guard<std::mutex> g(s_sessMux);
-        if (s_sessionIsWork && s_sessionGoal >= 0) {
+        int settleGoal = -1;
+        bool settleWrote = false;
+        {
+          std::lock_guard<std::mutex> g(s_sessMux);
+          if (s_sessionIsWork && s_sessionGoal >= 0) {
+            settleGoal = s_sessionGoal;
+            settleWrote = s_sessionWrote;
+            s_sessionGoal = -1;
+            s_sessionIsWork = false;
+          }
+          s_sessionWrote = false;   // 任何普通回复都消费掉写回标记（防串到无关会话）
+        }
+        if (settleGoal >= 0) {
           std::string gtext, prog, next;
-          if (mind.goalBrief(s_sessionGoal, gtext, prog, next)) {
-            if (s_sessionWrote) {
+          if (mind.goalBrief(settleGoal, gtext, prog, next)) {
+            if (settleWrote) {
               memory.logEvent("event", "【目标推进】「" + utf8_cut(gtext, 30) + "」本次会话已写回进展。");
               mind.trustUpdate(1, 0);
               mind.onDiscovery(0.4f);       // 推进目标=发现新知（好奇满足）
-              ESP_LOGI(TAG, "目标推进结算：[%d]「%s」已写回", s_sessionGoal + 1, gtext.c_str());
+              ESP_LOGI(TAG, "目标推进结算：[%d]「%s」已写回", settleGoal + 1, gtext.c_str());
             } else {
               memory.logEvent("event", "【目标空转】「" + utf8_cut(gtext, 30) +
                                            "」本次会话未写回进展（教训：下次先查上次记录再动手）。");
               mind.trustUpdate(0, 1);
-              ESP_LOGI(TAG, "目标推进结算：[%d]「%s」未写回（空转）", s_sessionGoal + 1, gtext.c_str());
+              ESP_LOGI(TAG, "目标推进结算：[%d]「%s」未写回（空转）", settleGoal + 1, gtext.c_str());
             }
+            s_smIdleSettle = !settleWrote;   // 结算 → 魂会静态（同任务，下一拍读）
           }
-          s_sessionGoal = -1;
-          s_sessionIsWork = false;
         }
-        s_sessionWrote = false;   // 任何普通回复都消费掉写回标记（防串到无关会话）
       }
       if (s_lastUserLen) {
         mind.evolveAfterChat((int)s_lastUserLen);
@@ -751,23 +783,15 @@ static void life_task(void*) {
       // 且云端对这种模板会收敛成同一句空话——实测与白天条目几乎逐字重复）
       if (s_remindArmed && !busyNow && mind.intentCount() > 0 && !in_quiet_window() &&
           !owner_recent(8 * 60000UL)) {
-        // P1 目标轮转：优先"最久未推进"的活跃目标（focusGoal），提醒过后由
-        // heartbeat 把 lastWorked 刷新？——不刷新；提醒只是念到，不算推进。
-        // 轮转用 s_remindSeq 在活跃目标里取模，避免永远只提第一条。
-        int activeN = 0;
-        int activeIdx[4];
-        for (int i = 0; i < mind.intentCount() && activeN < 4; i++) {
-          std::string t = mind.intent(i);
-          if (!t.empty()) activeIdx[activeN++] = i;
-        }
+        // P1 目标轮转：只在**活跃**目标里轮转（提醒一个已完成/受阻的目标会显得糊涂），
+        // s_remindSeq 取模避免永远只提第一条；提醒只是念到，不算推进（不刷 lastWorked）
+        int activeN = mind.activeGoalCount();
         if (activeN == 0) {
           s_remindArmed = false;
         } else {
-          int gi = activeIdx[s_remindSeq % activeN];
-          std::string idea = mind.intent(gi);
-          std::string prog, next;
-          mind.goalBrief(gi, idea, prog, next);
-          if (idea.empty()) {
+          int gi = mind.activeGoalAt(s_remindSeq % activeN, activeN);
+          std::string idea, prog, next;
+          if (gi < 0 || !mind.goalBrief(gi, idea, prog, next) || idea.empty()) {
             s_remindArmed = false;   // 目标已过期/被删：等下一轮对话重新武装
           } else {
             char pend[640];

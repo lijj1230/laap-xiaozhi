@@ -139,14 +139,17 @@ void laap_register_consciousness_tools() {
                         return std::string("action 必须是 progress/next/blocked/done 之一");
                     uint8_t st = 255;
                     bool ok = laap::life_goal_update(goal, action, note, &st);
-                    if (!ok)
+                    if (!ok) {
+                        // st==254 保留位；255=未命中目标。未命中让云端自查重试一次是安全的
+                        //（工具回执里给了修正路径），与"入队即 true 永动机"不同类
                         return std::string("未找到匹配目标：先用 goal_context 核对目标原文，"
-                                           "goal 参数要能对上其中一条");
+                                           "goal 参数要能对上其中一条（或其开头）；"
+                                           "核对后重试一次即可，不要反复调用");
+                    }
                     static const char* stCn[] = {"推进中", "受阻", "已完成"};
-                    std::string out = st == 255 ? "已写回。"
-                                                : std::string("已写回。目标当前状态：") +
-                                                      stCn[st] + "。";
-                    out += "不要重复调用本工具；如需汇报，用一句话说明写了什么。";
+                    std::string out = "已写回。目标当前状态：";
+                    out += (st <= 2) ? stCn[st] : "未知";
+                    out += "。不要重复调用本工具；如需汇报，用一句话说明写了什么。";
                     ESP_LOGI(TAG, "MCP goal_update（%s|%s）← 云端", act.c_str(),
                              goal.c_str());
                     return out;
