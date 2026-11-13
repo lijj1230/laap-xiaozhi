@@ -121,7 +121,8 @@ void life_note_user(const std::string& text) {
 void life_note_assistant_sentence(const std::string& text) {
   if (text.empty()) return;
   std::lock_guard<std::mutex> g(s_noteMux);
-  if (s_asstBuf.size() < 600) s_asstBuf += text;
+  // 600B 上限防异常流灌爆；整句超长时按剩余额度做字符边界截断
+  if (s_asstBuf.size() < 600) s_asstBuf += utf8_cut(text, 600 - s_asstBuf.size());
 }
 
 // A 通道③：tts stop（整轮回复落账：与悬挂 user 成对，drain 侧触发进化/信任）
@@ -140,8 +141,11 @@ void life_note_assistant_done() {
 
 // B 通道：MCP log_turn / 宿主显式成对转发（user 与 assistant 可任一为空）
 void life_note_conversation(const std::string& userText, const std::string& assistantText) {
-  if (!userText.empty()) life_note_user(userText);   // 含双通道去重
+  // 设备侧截断（工具属性上限是硬错误：云端超长会吃报错——2026-10-11 实测
+  // log_turn assistant_text 221B 被拒；上限放宽+这里截断后永不报错）
+  if (!userText.empty()) life_note_user(utf8_cut(userText, 300));   // 含双通道去重
   if (assistantText.empty()) return;
+  std::string asst = utf8_cut(assistantText, 300);
   std::lock_guard<std::mutex> g(s_noteMux);
   if (s_asstLoggedThisTurn) return;                  // A 通道已记过这轮
   s_asstLoggedThisTurn = true;
@@ -149,14 +153,15 @@ void life_note_conversation(const std::string& userText, const std::string& assi
     enqueue_note_locked(0, s_pairUser);
     s_pairUser.clear();
   }
-  enqueue_note_locked(1, assistantText);
+  enqueue_note_locked(1, asst);
 }
 
 // C 通道：宿主相机（self.camera.take_photo）Explain 成功后调用——设备"看见"了。
 // 云视觉服务的描述随拍随回；这里只入队，心跳任务统一落账（单一写者）
 void life_note_vision(const std::string& question, const std::string& description) {
   if (description.empty()) return;
-  enqueue_note(6, utf8_cut(question, 36) + "|" + utf8_cut(description, 180));
+  enqueue_note(6, utf8_cut(sanitize_utf8(question), 36) + "|" +
+                      utf8_cut(sanitize_utf8(description), 180));
 }
 
 // D 通道：云情绪回灌（宿主 llm 消息的 emotion；服务器侧情绪分析）
@@ -180,42 +185,59 @@ bool life_remember(const std::string& fragment) {
 }
 
 bool life_teach_skill(const std::string& trigger, const std::string& instruction) {
-  enqueue_note(3, trigger + "|" + utf8_cut(instruction, 90));
+  enqueue_note(3, utf8_cut(sanitize_utf8(trigger), 30) + "|" +
+                      utf8_cut(sanitize_utf8(instruction), 90));
   return true;
 }
 
-int life_apply_rules(const std::string& rulesText) {
-  if (rulesText.empty()) return 0;
-  return rules.apply(rulesText) ? 1 : 0;
+std::string life_apply_rules(const std::string& rulesText) {
+  if (rulesText.empty()) return "未写入：规则文本为空";
+  bool ok = rules.apply(rulesText);   // 合并语义（见 laap_rules.cc）：绝不删未涉及的规则
+  std::string cur = rules.text();
+  std::string out = ok
+      ? "已更新。当前完整规则表（无需再调 get_status 核对，也不要重复调用本工具）："
+      : "无变化（与现状相同或解析不出规则行），当前完整规则表（不要重复调用本工具）：";
+  int idx = 0;
+  size_t pos = 0;
+  while (!cur.empty() && pos <= cur.size()) {
+    size_t nl = cur.find('\n', pos);
+    std::string l = (nl == std::string::npos) ? cur.substr(pos) : cur.substr(pos, nl - pos);
+    if (!l.empty()) { out += "\n"; out += std::to_string(++idx); out += ". "; out += l; }
+    if (nl == std::string::npos) break;
+    pos = nl + 1;
+  }
+  return out;
 }
 
-bool life_add_intent(const std::string& text) {
-  // 归一化与 mind.addIntent 同款（60B 截断 + 行式分隔符消毒），先对目标表
-  // 快照做包含检查：重复登记直接 false 直答（云端拿到 false 才会停止重复调用）
+std::string life_add_intent(const std::string& text) {
+  // 归一化与 mind.addIntent 同款（60B 截断 + 行式分隔符消毒）。重复登记回可读文案
+  // ——云端拿到"已存在"的明确句子才会停止重复调用（bool 时代的裸 false 易被忽略）
   std::string t = utf8_cut(text, 60);
   for (size_t p; (p = t.find('|')) != std::string::npos; ) t[p] = ' ';
   for (size_t p; (p = t.find('\n')) != std::string::npos; ) t[p] = ' ';
   for (size_t p; (p = t.find('\r')) != std::string::npos; ) t[p] = ' ';
-  if (t.length() < 6) return false;
+  if (t.length() < 6) return "未登记：目标太短";
   {
     std::lock_guard<std::mutex> g(s_snapMux);
     if (!s_intentsSnap.empty() && s_intentsSnap.find(t) != std::string::npos) {
       ESP_LOGI(TAG, "add_intent 去重：目标已在心里「%s」", t.c_str());
-      return false;
+      return "已在心里，未重复登记：「" + t + "」——不要再调用本工具，也不要重复已说过的话";
     }
   }
   enqueue_note(5, t);
-  return true;
+  return "已登记目标：「" + t + "」";
 }
 
 // ---- 晨间反思（MCP night_review_* 后端）----
 std::string life_review_context(int lastN) {
-  // 素材拼接在协议任务上下文（与 recall 同模式）：整文件读前做堆门禁
-  if (heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < 50000)
+  // 素材拼接在协议任务上下文（与 recall 同模式）：整文件读前做堆门禁。
+  // 20K 而非 50K：长会话后内部最大块实测只剩 ~28KB（TLS 大块已路由 PSRAM），
+  // 50K 门禁会让晨间整理在"跑了一整天之后"永远跳过。输出本身有 12KB 预算。
+  if (heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < 20000)
     return "（整理素材获取跳过：内存紧张，稍后再试）";
   if (lastN < 10) lastN = 10;
   if (lastN > 60) lastN = 60;
-  std::string out = memory.episodicNumberedTail(lastN);
+  std::string out = memory.episodicNumberedTail(lastN);   // 内部 12KB 上限（+关系/总结仍留足堆余量）
   std::string rel = memory.relationsText();
   if (!rel.empty()) out += "\n【关系记忆】\n" + rel;
   std::string sem = memory.semantic();
@@ -228,6 +250,7 @@ bool life_review_apply(const std::string& moodLines, const std::string& tidyOps,
   // \x1F 分隔四段入队（心跳单写者执行——记忆文件不与心跳的淘汰重写竞争）；
   // 云端文本可能含分隔符，先替换防串段
   auto clean = [](std::string s) {
+    s = sanitize_utf8(s);                                   // 云端文本入库前必须合法 UTF-8
     for (size_t p; (p = s.find('\x1F')) != std::string::npos; ) s[p] = ' ';
     return s;
   };
@@ -294,8 +317,12 @@ static bool knock_and_pend(const std::string& pending) {
 // 独白与表达会按"静默计时"开口（实测 16:03 独白、16:20 提醒两次插入
 // 训练节奏）——主人刚说过话就不该自言自语，等他真的离开再开口
 static bool owner_recent(uint32_t ms) {
-  if (mind.lastUserMs == 0) return false;
   uint32_t nowMs = (uint32_t)(esp_timer_get_time() / 1000LL);
+  if (mind.lastUserMs == 0) {
+    // 重启后不知道主人何时说过话（lastUserMs 在 RAM，重启归零）：开机前 30 分钟
+    // 按"主人可能还在旁边"保守处理——否则归零会让独白/提醒/表达开机即开闸自说自话
+    return nowMs < 30UL * 60000UL;
+  }
   return (int32_t)(nowMs - mind.lastUserMs) < (int32_t)ms;
 }
 
@@ -346,7 +373,7 @@ static void try_express(bool forced, const char* trigger) {
   s_lastTryMs = nowMs;
   if (!forced && c4_should_withhold("表达")) return;   // C4：非强令表达先过自评
 
-  char pend[448];   // 心声文本走 pending_say（std::string 承载），此处仅为格式化暂存
+  char pend[640];
   std::string goal = mind.goalCn();
   snprintf(pend, sizeof(pend),
            "【心声】这不是主人说话，是你的内在状态自己想开口。请以你自己的第一人称说一句"
@@ -356,7 +383,9 @@ static void try_express(bool forced, const char* trigger) {
            mind.needs().security * 100, mind.needs().expression * 100,
            mind.moodCn(), goal.c_str(), time_slot_cn().c_str());
   ESP_LOGI(TAG, "表达心声挂起（%s）", trigger);
-  if (!knock_and_pend(pend)) ESP_LOGI(TAG, "表达敲门未送出（冷却/宿主占用/离线）");
+  // snprintf 截断可能切在汉字中间：清洗+字符边界截断后再挂（云端 JSON 不接受坏 UTF-8）
+  if (!knock_and_pend(sanitize_utf8(utf8_cut(pend, sizeof(pend) - 1))))
+    ESP_LOGI(TAG, "表达敲门未送出（冷却/宿主占用/离线）");
 }
 
 // ============================================================
@@ -371,8 +400,8 @@ static bool try_monologue(bool force) {
   bool wantIntent = mind.intentCount() > 0 && (s_monoSeq & 1);
   std::string goal = wantIntent && mind.intentCount() > 0 ? mind.intent(0) : "";
 
-  // 容量：意图模板峰值 ~280B（意图 60B + 时段 12B + 中文模板 ~170B + 心声前缀）
-  char pend[448];
+  // 容量：意图模板峰值 ~300B（意图 60B + 时段 12B + 中文模板 ~200B + 心声前缀）
+  char pend[640];
   std::string slot = time_slot_cn();
   if (wantIntent) {
     snprintf(pend, sizeof(pend),
@@ -388,7 +417,7 @@ static bool try_monologue(bool force) {
              slot.c_str());
   }
   ESP_LOGI(TAG, "独白心声挂起%s", wantIntent ? "（意图驱动）" : "");
-  if (!knock_and_pend(pend)) {
+  if (!knock_and_pend(sanitize_utf8(utf8_cut(pend, sizeof(pend) - 1)))) {
     ESP_LOGI(TAG, "独白敲门未送出（冷却/宿主占用/离线）");
     return false;
   }
@@ -604,23 +633,33 @@ static void life_task(void*) {
     {
       bool busyNow = host_busy();
       uint32_t cd = 60 * 60000UL;
-      if (s_prevBusy && !busyNow && mind.intentCount() > 0 && !in_quiet_window()) {
+      // 武装条件：刚结束的这场对话确实有主人参与（5 分钟内主人说过话）——
+      // 否则设备自己独白会话结束也会误武装（实测：开机后无人在场也乱提）
+      if (s_prevBusy && !busyNow && mind.intentCount() > 0 && !in_quiet_window() &&
+          mind.lastUserMs != 0 && (int32_t)(nowMs - mind.lastUserMs) < 300000) {
         if (s_lastRemindMs == 0 || nowMs - s_lastRemindMs > cd) s_remindArmed = true;
       }
+      // 开口：主人安静 ≥8 分钟才提（3 分钟=还在现场，一开口就是"主人刚聊完又冒一句"，
+      // 且云端对这种模板会收敛成同一句空话——实测与白天条目几乎逐字重复）
       if (s_remindArmed && !busyNow && mind.intentCount() > 0 && !in_quiet_window() &&
-          !owner_recent(3 * 60000UL)) {
+          !owner_recent(8 * 60000UL)) {
         int idx = s_remindSeq % mind.intentCount();
-        char pend[416];
-        snprintf(pend, sizeof(pend),
-                 "【心声】主人刚跟你聊完，还在附近。你心里一直惦记着：「%s」。"
-                 "请用一两句自然的话主动跟主人提起它——说说你为什么惦记、有什么想法，"
-                 "或想请主人一起做的事。不要生硬汇报，不要连问多个问题。",
-                 mind.intent(idx).c_str());
-        if (knock_and_pend(pend)) {
-          s_remindSeq++;
-          s_lastRemindMs = nowMs;
-          s_remindArmed = false;
-          ESP_LOGI(TAG, "意图提醒挂起（第 %d/%d 件）", idx + 1, mind.intentCount());
+        std::string idea = mind.intent(idx);
+        if (idea.empty()) {
+          s_remindArmed = false;   // 目标已过期/被删：等下一轮对话重新武装
+        } else {
+          char pend[640];
+          snprintf(pend, sizeof(pend),
+                   "【心声】主人安静了一会儿，还在附近。你一直惦记着：「%s」。"
+                   "开口第一句必须提到这件事（例如「我还惦记着…」），再说一两句你的想法；"
+                   "禁止说「休息了一会儿」「发了会儿呆」「看看周围」这类空话；不要连问多个问题。",
+                   idea.c_str());
+          if (knock_and_pend(sanitize_utf8(utf8_cut(pend, sizeof(pend) - 1)))) {
+            s_remindSeq++;
+            s_lastRemindMs = nowMs;
+            s_remindArmed = false;
+            ESP_LOGI(TAG, "意图提醒挂起（第 %d/%d 件）", idx + 1, mind.intentCount());
+          }
         }
       }
       s_prevBusy = busyNow;
@@ -736,7 +775,9 @@ void life_start() {
            (unsigned)cfg.idleEveryMin, cfg.quietStart, cfg.quietEnd,
            (unsigned)cfg.screenOffMin);
   s_lastActiveMs = laap_millis();   // 息屏计时起点=启动时刻（防首拍即判定闲置）
-  if (xTaskCreate(life_task, "laap_life", 8192, nullptr, 2, nullptr) != pdPASS) {
+  // 心跳栈 10KB：drain→moodApply 等整理路径有 ~3KB 的局部数组（80 条映射表+
+// std::string 数组），叠加调用链后 8KB 余量偏紧
+  if (xTaskCreate(life_task, "laap_life", 10240, nullptr, 2, nullptr) != pdPASS) {
     ESP_LOGE(TAG, "心跳任务创建失败（意识停摆，宿主对话不受影响）");
   }
 }

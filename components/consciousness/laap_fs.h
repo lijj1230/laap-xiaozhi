@@ -19,6 +19,9 @@ char* fs_read_alloc(const std::string& path, size_t maxBytes, size_t& len);
 
 bool fs_read(const std::string& path, std::string& out);   // 不存在=false
 bool fs_write(const std::string& path, const std::string& content);          // 原子：tmp+rename
+// 裸缓冲原子写（大文件重写用：调用方在 PSRAM 里拼结果——内部堆放不下连续大块，
+// std::string 增长失败在 -fno-exceptions 下=abort）
+bool fs_write_buf(const std::string& path, const char* data, size_t len);
 bool fs_append(const std::string& path, const std::string& line);            // 追加一行（含\n）
 bool fs_remove(const std::string& path);
 bool fs_exists(const std::string& path);

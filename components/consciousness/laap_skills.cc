@@ -1,5 +1,6 @@
 #include "laap_skills.h"
 #include "laap_fs.h"
+#include "laap_util.h"   // sanitize_utf8（云端/盘上文本入库前清洗）
 #include <esp_log.h>
 
 static const char* TAG = "laap_skills";
@@ -19,7 +20,7 @@ std::string utf8_cut(const std::string& s, size_t maxBytes) {
   return s.substr(0, cut);
 }
 
-void LaapSkills::ensureLoaded() {
+void LaapSkills::ensureLoadedLocked() {
   if (loaded_) return;
   loaded_ = true;
   std::string content;
@@ -36,8 +37,9 @@ void LaapSkills::ensureLoaded() {
     size_t b1 = ln.find('|');
     if (b1 == std::string::npos || b1 == 0) continue;
     size_t b2 = ln.find('|', b1 + 1);
-    std::string trig = ln.substr(0, b1);
-    std::string instr = (b2 != std::string::npos) ? ln.substr(b1 + 1, b2 - b1 - 1) : ln.substr(b1 + 1);
+    std::string trig = sanitize_utf8(ln.substr(0, b1));   // 盘上历史毒字节：装载时清洗
+    std::string instr = sanitize_utf8((b2 != std::string::npos) ? ln.substr(b1 + 1, b2 - b1 - 1)
+                                                                : ln.substr(b1 + 1));
     uint16_t hits = 0;
     if (b2 != std::string::npos) hits = (uint16_t)atoi(ln.substr(b2 + 1).c_str());
     if (trig.empty() || instr.empty()) continue;
@@ -69,9 +71,10 @@ int LaapSkills::find(const std::string& trigger) const {
 }
 
 bool LaapSkills::teach(const std::string& trigger, const std::string& instruction) {
-  ensureLoaded();
-  std::string trig = utf8_cut(trigger, 30);       // ≤10 字
-  std::string instr = utf8_cut(instruction, 90);  // ≤30 字
+  std::lock_guard<std::mutex> g(mux_);
+  ensureLoadedLocked();
+  std::string trig = utf8_cut(sanitize_utf8(trigger), 30);       // ≤10 字
+  std::string instr = utf8_cut(sanitize_utf8(instruction), 90);  // ≤30 字
   auto sanitize = [](std::string& v) {
     size_t p;
     while ((p = v.find('|')) != std::string::npos) v[p] = ' ';
@@ -95,24 +98,27 @@ bool LaapSkills::teach(const std::string& trigger, const std::string& instructio
 }
 
 void LaapSkills::hit(const std::string& userText) {
-  ensureLoaded();
+  std::lock_guard<std::mutex> g(mux_);
+  ensureLoadedLocked();
   bool changed = false;
   for (int i = 0; i < n_; i++)
     if (!s_[i].trig.empty() && userText.find(s_[i].trig) != std::string::npos) {
-      if (s_[i].hits < 60000) s_[i].hits++;     // 饱和加法防 uint16 回绕（v3.51）
-      changed = true;
+      if (s_[i].hits < 60000) { s_[i].hits++; changed = true; }   // 饱和加法防 uint16 回绕
+      // 已饱和：不再为同一条反复落盘（旧实现每轮都 save=白磨 flash）
     }
   if (changed) save();
 }
 
 void LaapSkills::clear() {
+  std::lock_guard<std::mutex> g(mux_);
   fs_remove(SKILLS_PATH);
   n_ = 0;
   loaded_ = true;
 }
 
 std::string LaapSkills::promptLine() {
-  ensureLoaded();
+  std::lock_guard<std::mutex> g(mux_);
+  ensureLoadedLocked();
   if (!n_) return "";
   std::string out = "[口令技能] 主人亲手教过你这些，触发词出现时必须照做：\n";
   for (int i = 0; i < n_; i++) out += "说「" + s_[i].trig + "」→ " + s_[i].instr + "\n";
@@ -120,7 +126,8 @@ std::string LaapSkills::promptLine() {
 }
 
 std::string LaapSkills::text() {
-  ensureLoaded();
+  std::lock_guard<std::mutex> g(mux_);
+  ensureLoadedLocked();
   std::string out;
   for (int i = 0; i < n_; i++) {
     out += "说「" + s_[i].trig + "」→ " + s_[i].instr + "（命中" + std::to_string(s_[i].hits) + "次）\n";

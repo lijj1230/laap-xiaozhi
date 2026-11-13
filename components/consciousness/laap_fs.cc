@@ -71,13 +71,17 @@ bool fs_read(const std::string& path, std::string& out) {
 }
 
 bool fs_write(const std::string& path, const std::string& content) {
+  return fs_write_buf(path, content.data(), content.size());
+}
+
+bool fs_write_buf(const std::string& path, const char* data, size_t len) {
   if (!s_mounted) return false;
   std::string tmp = MOUNT + path + ".tmp";
   FILE* f = fopen(tmp.c_str(), "wb");
   if (!f) { ESP_LOGE(TAG, "写失败(开tmp): %s", path.c_str()); return false; }
-  size_t w = fwrite(content.data(), 1, content.size(), f);
+  size_t w = len ? fwrite(data, 1, len, f) : 0;
   fclose(f);
-  if (w != content.size()) { remove(tmp.c_str()); return false; }
+  if (w != len) { remove(tmp.c_str()); return false; }
   std::string dst = MOUNT + path;
   // 先试覆盖 rename（littlefs 的 rename 是原子替换），失败才 remove——
   // 缩掉"remove 与 rename 之间掉电=文件全丢"的窗口（审计 2026-10-05）
@@ -112,9 +116,9 @@ size_t fs_size(const std::string& path) {
   FILE* f = fopen((MOUNT + path).c_str(), "rb");
   if (!f) return 0;
   fseek(f, 0, SEEK_END);
-  size_t sz = ftell(f);
+  long sz = ftell(f);
   fclose(f);
-  return sz;
+  return sz > 0 ? (size_t)sz : 0;
 }
 
 char fs_last_char(const std::string& path) {

@@ -8,6 +8,7 @@
 #include <string>
 #include <cstdint>
 #include <vector>
+#include <mutex>
 
 namespace laap {
 
@@ -35,20 +36,26 @@ public:
   std::string semantic() const;
   void setSemantic(const std::string& s);
   std::string episodicTail(int n);
-  std::string episodicNumberedTail(int n);               // "12. {json}"（绝对行号）
+  // "12. {json}"（绝对行号）。maxBytes=内部堆输出上限，超出时丢最旧行
+  // （面板/晨间整理可能一次要 300 行；不设上限时 std::string 增长需要连续
+  //   大块内部内存——长会话后最大块仅 ~28KB，分配失败在 -fno-exceptions 下=abort）
+  std::string episodicNumberedTail(int n, size_t maxBytes = 12000);
   void applyTidyOps(const std::string& opsJson);         // [{"n":行号,"op":"del"}] ≤12 条
   float noveltyOf(const std::string& text);              // 新颖度 0..1（-1=无法评估；关键词基线）
   void clearAll();
   void onRestored();                                     // 快照恢复后对齐 RAM 计数
   void reloadWork();                                     // 从盘上末段重建工作环
 
-  uint32_t count() const { return count_; }
+  uint32_t count() const;
 
 private:
   static const int WORK_MAX = 40;
   std::string work_[WORK_MAX];
   int workHead_ = 0, workLen_ = 0;
   uint32_t count_ = 0;
+  // 跨任务串行：心跳写（记账/整理）与协议任务、httpd 任务读（召回/面板）并发。
+  // 递归锁：recallSmart→relationsFor、logEvent→appendEpisodic→rewrite 等内部再入
+  mutable std::recursive_mutex mux_;
   void appendEpisodic(const char* role, const std::string& rawText);
   void rewriteEpisodicByScore();
 };

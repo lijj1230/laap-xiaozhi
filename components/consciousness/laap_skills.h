@@ -7,6 +7,7 @@
 //   hits 只做热度记录（满 12 条淘汰最冷）。截断全部走 utf8_cut。
 // ============================================================
 #include <string>
+#include <mutex>
 
 namespace laap {
 
@@ -28,7 +29,10 @@ private:
   Skill s_[12];
   int n_ = 0;
   bool loaded_ = false;
-  void ensureLoaded();
+  // 跨任务串行：心跳（hit/teach/promptLine）与 httpd 面板（promptLine）、
+  // 协议任务（可能读）并发；std::string 成员无锁并发读写=堆损坏
+  std::mutex mux_;
+  void ensureLoadedLocked();
   void save();
   int find(const std::string& trigger) const;
 };

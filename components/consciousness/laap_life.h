@@ -40,8 +40,8 @@ std::string life_status_snapshot();              // 意识状态 JSON（mutex �
 std::string life_recall(const std::string& query, int maxChars);  // 关键词召回
 bool life_remember(const std::string& fragment); // 记忆强化（权重 +0.5）
 bool life_teach_skill(const std::string& trigger, const std::string& instruction);
-int life_apply_rules(const std::string& rulesText);
-bool life_add_intent(const std::string& text);
+std::string life_apply_rules(const std::string& rulesText);   // 合并语义；返回当前完整规则表
+std::string life_add_intent(const std::string& text);         // 返回可读结果（含"已存在"）
 
 // ---- 晨间反思（原版夜间任务链的 MCP 化：云 LLM 出判断，设备执行变更）----
 // 梦/睡时整理语义：心跳在清晨触发，云 LLM 调 context 取素材 → apply 提交变更

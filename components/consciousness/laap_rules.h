@@ -6,6 +6,7 @@
 //   约束：最多 6 条、单条 ≤90 字节；无产出/无变化不写盘（省磨损）。
 // ============================================================
 #include <string>
+#include <mutex>
 
 namespace laap {
 
@@ -14,13 +15,14 @@ public:
   std::string promptLine();               // 注入用整段（无规则返回空串）
   std::string text();                     // 原始规则文本
   int count();
-  bool apply(const std::string& llmOutput);  // 解析落盘，返回 true=确实更新
+  bool apply(const std::string& llmOutput);  // 解析落盘（合并语义），返回 true=确实更新
   void clear();
 
 private:
   std::string cache_;
   bool loaded_ = false;
-  void ensureLoaded();
+  std::mutex mux_;                        // 跨任务串行：心跳读 promptLine／协议任务 apply+text
+  void ensureLoadedLocked();
 };
 
 extern LaapRules rules;

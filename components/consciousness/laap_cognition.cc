@@ -71,7 +71,10 @@ void Cognition::begin() {
   saveEvolution(true);
   loadIntents();
   dropStaleIntents((uint32_t)time(nullptr));
-  lastUserMs = laap_millis();
+  // 0 = "本次开机还没听主人说过话"。不能填开机时刻：owner_recent 的
+  // "重启后前 30 分钟按主人在场保守处理"依赖这个哨兵；填了它，重启后
+  // 满 5 分钟就会开始独白/提醒（2026-10-11 实测"刚重启就自说自话"）
+  lastUserMs = 0;
 }
 
 // ================= PSI 心跳 =================
@@ -96,7 +99,7 @@ void Cognition::tick(float dtMin) {
     if (negGain_ > 1.0f) negGain_ = 1.0f;
   }
   float aloneMin = (laap_millis() - lastUserMs) / 60000.0f;
-  bool quiet = aloneMin > 5.0f;
+  bool quiet = lastUserMs != 0 && aloneMin > 5.0f;   // 0=开机还没人说话：不算"独处"
   if (night)        n_.energy -= 0.020f * dtMin;
   else if (quiet)   n_.energy -= 0.009f * dtMin;
   if (quiet) {
@@ -157,6 +160,7 @@ void Cognition::onDiscovery(float gain01) {
 static const char* INTENTS_PATH = "/mem/intents.txt";
 
 void Cognition::loadIntents() {
+  std::lock_guard<std::recursive_mutex> g(intentsMux_);
   intentN_ = 0;
   std::string content;
   if (!fs_read(INTENTS_PATH, content)) return;
@@ -197,12 +201,14 @@ void Cognition::resetEvolution() {
 }
 
 void Cognition::clearAllIntents() {
+  std::lock_guard<std::recursive_mutex> g(intentsMux_);
   intentN_ = 0;
   fs_remove(INTENTS_PATH);
 }
 
 bool Cognition::addIntent(const std::string& text, uint32_t ts) {
-  std::string t = utf8_cut(text, 60);
+  std::lock_guard<std::recursive_mutex> g(intentsMux_);
+  std::string t = utf8_cut(sanitize_utf8(text), 60);
   // intents.txt 是 "ts|text" 行式落盘：竖线/换行会破坏行结构与独白模板引用
   for (size_t p; (p = t.find('|')) != std::string::npos; ) t[p] = ' ';
   for (size_t p; (p = t.find('\n')) != std::string::npos; ) t[p] = ' ';
@@ -222,6 +228,7 @@ bool Cognition::addIntent(const std::string& text, uint32_t ts) {
 }
 
 void Cognition::dropIntent(int i) {
+  std::lock_guard<std::recursive_mutex> g(intentsMux_);
   if (i < 0 || i >= intentN_) return;
   for (int k = i; k < intentN_ - 1; k++) { intents_[k] = intents_[k + 1]; intentBorn_[k] = intentBorn_[k + 1]; }
   intentN_--;
@@ -229,15 +236,28 @@ void Cognition::dropIntent(int i) {
 }
 
 void Cognition::dropStaleIntents(uint32_t nowTs) {
+  std::lock_guard<std::recursive_mutex> g(intentsMux_);
   for (int i = intentN_ - 1; i >= 0; i--)
     if (intentBorn_[i] && nowTs > intentBorn_[i] + 7UL * 86400UL) dropIntent(i);
 }
 
 std::string Cognition::intentsLine() const {
+  std::lock_guard<std::recursive_mutex> g(intentsMux_);
   if (intentN_ == 0) return "";
   std::string s = "心里惦记的事：";
   for (int i = 0; i < intentN_; i++) { if (i) s += "、"; s += "「" + intents_[i] + "」"; }
   return s;
+}
+
+std::string Cognition::intent(int i) const {
+  std::lock_guard<std::recursive_mutex> g(intentsMux_);   // 按值返回：调用方拿到独立串
+  if (i < 0 || i >= intentN_) return "";
+  return intents_[i];
+}
+
+int Cognition::intentCount() const {
+  std::lock_guard<std::recursive_mutex> g(intentsMux_);
+  return intentN_;
 }
 
 void Cognition::onError() {
@@ -266,7 +286,7 @@ void Cognition::senseBody(float tempC, int rssi, uint32_t upMs, float dtMin) {
 
 // 相机看见（宿主在拍照 Explain 成功后经 life_note_vision 落账到心跳任务调用）
 void Cognition::onVision(const std::string& description) {
-  lastSeen = utf8_cut(description, 90);
+  lastSeen = utf8_cut(sanitize_utf8(description), 90);   // 云端视觉文本：入世界模型前清洗
   lastSeenMs = laap_millis();
 }
 

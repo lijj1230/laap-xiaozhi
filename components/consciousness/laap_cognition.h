@@ -10,6 +10,7 @@
 // ============================================================
 #include <cstdint>
 #include <string>
+#include <mutex>
 
 namespace laap {
 
@@ -74,8 +75,10 @@ public:
   void clearAllIntents();
   void resetEvolution();
   std::string intentsLine() const;
-  const std::string& intent(int i) const { return intents_[i]; }
-  int intentCount() const { return intentN_; }
+  // 目标表会跨任务读：心跳写（drain addIntent/dropStale）＋协议任务 recall、
+  // httpd 面板 /api/prompt 读。std::string 无锁并发=堆损坏，统一走锁+按值返回。
+  std::string intent(int i) const;
+  int intentCount() const;
   void onError();
   void sense(float motion, int rssi);
   void senseBody(float tempC, int rssi, uint32_t upMs, float dtMin);
@@ -135,6 +138,7 @@ private:
   std::string intents_[3];
   uint32_t intentBorn_[3] = {0, 0, 0};
   int intentN_ = 0;
+  mutable std::recursive_mutex intentsMux_;   // addIntent→dropIntent 等内部再入
   void loadIntents();
   void saveIntents();
   bool loadEvolution();

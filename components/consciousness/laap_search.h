@@ -6,14 +6,21 @@
 //   8s 预算封顶 + 45KB 堆门禁软失败（v3.76h 教训）。
 // ============================================================
 #include <string>
+#include <mutex>
 
 namespace laap {
 
 class LaapSearch {
 public:
-  // 返回 ≤maxLen 字节知识文本（"标题：摘要；…"）；失败/无结果返回 ""
-  std::string search(const std::string& query, int maxHit = 3, int maxLen = 500);
+  // 返回 ≤maxLen 字节知识文本（"标题：摘要；…"，按查询相关度排序）；失败/无结果返回 ""
+  std::string search(const std::string& query, int maxHit = 5, int maxLen = 800);
   std::string lastError;
+
+private:
+  // 跨任务互斥（协议任务=云端工具调用 / httpd 任务=面板测试）：并发会撕裂成员
+  // std::string（原版 laapNetLock 同款教训——String 撕裂=堆损坏+莫名重启）；
+  // 拿不到锁降级为"本次放弃"，不长等（调用方含会阻塞对话的协议任务）
+  std::mutex mux_;
 };
 
 extern LaapSearch laapSearch;

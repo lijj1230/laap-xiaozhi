@@ -282,8 +282,16 @@ static esp_err_t h_cfg_post(httpd_req_t* req) {
   static const char* keys[] = {"express_cd_min",  "idle_silence_min", "idle_every_min",
                                "quiet_start",      "quiet_end",        "screen_off_min"};
   // 请求体只能读一次：先整读进缓冲，再逐个键解析（逐键 recv=第 2 键起拿到空 body，实测踩坑）
+  // 单次 recv 可能只返回部分 body（慢客户端/分片）：循环读满 content_len
   char buf[512];
-  int len = httpd_req_recv(req, buf, sizeof(buf) - 1);
+  int len = 0;
+  int remaining = req->content_len;
+  if (remaining > (int)sizeof(buf) - 1) remaining = (int)sizeof(buf) - 1;
+  while (len < remaining) {
+    int r = httpd_req_recv(req, buf + len, remaining - len);
+    if (r <= 0) break;   // 超时/无数据（HTTPD_SOCK_ERR_TIMEOUT）：用已读到的部分
+    len += r;
+  }
   bool any = false;
   if (len > 0) {
     buf[len] = 0;

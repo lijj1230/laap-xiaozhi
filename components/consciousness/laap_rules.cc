@@ -1,6 +1,7 @@
 #include "laap_rules.h"
 #include "laap_fs.h"
 #include "laap_skills.h"   // utf8_cut
+#include "laap_util.h"     // bigram_coverage（合并语义的相似判定）
 #include <esp_log.h>
 
 static const char* TAG = "laap_rules";
@@ -12,20 +13,23 @@ namespace laap {
 
 LaapRules rules;   // 全局实例（头文件 extern 声明；M5 心跳注入系统提示词首次使用）
 
-void LaapRules::ensureLoaded() {
+void LaapRules::ensureLoadedLocked() {
   if (loaded_) return;
   loaded_ = true;
   fs_read(RULES_PATH, cache_);
+  cache_ = sanitize_utf8(cache_);   // 盘上历史毒字节：装载时清洗（进 JSON 前必须合法 UTF-8）
   while (!cache_.empty() && (cache_.back() == '\n' || cache_.back() == '\r' || cache_.back() == ' ')) cache_.pop_back();
 }
 
 std::string LaapRules::text() {
-  ensureLoaded();
+  std::lock_guard<std::mutex> g(mux_);
+  ensureLoadedLocked();
   return cache_;
 }
 
 int LaapRules::count() {
-  ensureLoaded();
+  std::lock_guard<std::mutex> g(mux_);
+  ensureLoadedLocked();
   if (cache_.empty()) return 0;
   int n = 1;
   for (char c : cache_) if (c == '\n') n++;
@@ -33,7 +37,8 @@ int LaapRules::count() {
 }
 
 std::string LaapRules::promptLine() {
-  ensureLoaded();
+  std::lock_guard<std::mutex> g(mux_);
+  ensureLoadedLocked();
   if (cache_.empty()) return "";
   std::string s = cache_;
   std::string out;
@@ -48,7 +53,12 @@ std::string LaapRules::promptLine() {
 }
 
 bool LaapRules::apply(const std::string& llmOutput) {
-  // 行式解析：剥常见前缀（- • * 1. ① 等），只留像规则的行（v3.51 审计语义）
+  std::lock_guard<std::mutex> g(mux_);            // 跨任务串行（apply 后紧跟 text() 读，同锁分次取）
+  // ===== 合并语义（2026-10-11 数据事故修复）=====
+  // 旧语义=整表替换：云端一次"部分提交"（用户说'不要重复说'→只提交那一条）就把
+  // 6 条规则清成 1 条（实测发生并被用户发现）。现改为逐行合并——完全相同的跳过、
+  // 相似的（bigram 双向覆盖 ≥0.16）就地更新、全新且有余位则追加、满 6 条则写入
+  // 最相近的一条。**保证：任何提交都不会删除本次未涉及的规则，绝不清空。**
   std::string picked[RULES_MAX];
   int n = 0;
   size_t start = 0;
@@ -76,19 +86,58 @@ bool LaapRules::apply(const std::string& llmOutput) {
     while (!ln.empty() && (ln.back() == ' ' || ln.back() == '\r' || ln.back() == '\t')) ln.pop_back();
     if (ln.length() < 8 || ln.length() > 160) continue;
     if (ln.rfind("规则", 0) == 0 || ln.rfind("输出", 0) == 0 || ln.rfind("以下", 0) == 0 || ln.rfind("好的", 0) == 0) continue;
-    picked[n++] = utf8_cut(ln, RULE_BYTES);
+    picked[n++] = utf8_cut(sanitize_utf8(ln), RULE_BYTES);
   }
   if (!n) return false;
+  ensureLoadedLocked();
+  // 现有规则切槽
+  std::string slots[RULES_MAX];
+  int sc = 0;
+  {
+    size_t pos = 0;
+    while (sc < RULES_MAX && pos <= cache_.size() && !cache_.empty()) {
+      size_t nl = cache_.find('\n', pos);
+      std::string l = (nl == std::string::npos) ? cache_.substr(pos) : cache_.substr(pos, nl - pos);
+      if (!l.empty()) slots[sc++] = l;
+      if (nl == std::string::npos) break;
+      pos = nl + 1;
+    }
+  }
+  bool changed = false;
+  for (int i = 0; i < n; i++) {
+    const std::string& line = picked[i];
+    int best = -1;
+    float bestCov = -1;
+    bool exact = false;
+    for (int j = 0; j < sc; j++) {
+      if (slots[j] == line) { exact = true; break; }
+      float c1 = bigram_coverage(slots[j], line);
+      float c2 = bigram_coverage(line, slots[j]);
+      float m = c1 > c2 ? c1 : c2;
+      if (m > bestCov) { bestCov = m; best = j; }
+    }
+    if (exact) continue;                                    // 已有同款：跳过
+    if (best >= 0 && bestCov >= 0.16f) {                    // 相似：就地更新
+      if (slots[best] != line) { slots[best] = line; changed = true; }
+    } else if (sc < RULES_MAX) {                            // 全新：追加
+      slots[sc++] = line;
+      changed = true;
+    } else if (best >= 0 && slots[best] != line) {          // 满：写最相近的一条（不删不扩）
+      slots[best] = line;
+      changed = true;
+    }
+  }
+  if (!changed) return false;
   std::string merged;
-  for (int i = 0; i < n; i++) { if (i) merged += '\n'; merged += picked[i]; }
-  ensureLoaded();
-  if (merged == cache_) return false;             // 无变化不写盘（省磨损）
+  for (int j = 0; j < sc; j++) { if (j) merged += '\n'; merged += slots[j]; }
+  if (merged == cache_) return false;                       // 无变化不写盘（省磨损）
   if (!fs_write(RULES_PATH, merged)) { ESP_LOGE(TAG, "规则落盘失败"); return false; }
   cache_ = merged;
   return true;
 }
 
 void LaapRules::clear() {
+  std::lock_guard<std::mutex> g(mux_);
   fs_remove(RULES_PATH);
   cache_.clear();
 }

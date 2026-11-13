@@ -40,13 +40,11 @@ void laap_register_consciousness_tools() {
                 "the goals you keep in mind. IMPORTANT: if the field pending_say is present, "
                 "the device's own inner voice just woke you with the wake word and nobody is "
                 "speaking — follow pending_say and reply accordingly (first person, as the "
-                "life itself), then it will be cleared. When you notice in a conversation "
-                "that you said '我想…' or '我想查…' or '想学会…' — call consciousness.add_intent "
-                "afterwards so that wish becomes a real goal. Call this tool before replying "
+                "life itself), then it will be cleared. Call this tool before replying "
                 "when the user's message might trigger a taught skill or stored rule, when "
                 "the user asks what you have seen, when the user asks about your body or "
                 "physical condition (temperature/feelings), or when you need to match your "
-                "tone to the life's inner state.",
+                "tone to the life's inner state. Do NOT call it repeatedly for the same turn.",
                 PropertyList(),
                 [](const PropertyList&) -> ReturnValue {
                     ESP_LOGI(TAG, "MCP get_status ← 云端");
@@ -57,7 +55,7 @@ void laap_register_consciousness_tools() {
                 "Keyword-search the life's own long-term memory (episodes, relations, preferences "
                 "accumulated across reboots). Use when the user refers to past conversations "
                 "or asks 'do you remember ...'.",
-                PropertyList({Property("query", kPropertyTypeString).SetMaxLength(72),
+                PropertyList({Property("query", kPropertyTypeString).SetMaxLength(160),
                               Property("max_chars", kPropertyTypeInteger, 200, 50, 500)}),
                 [](const PropertyList& properties) -> ReturnValue {
                     std::string q = properties["query"].value<std::string>();
@@ -91,21 +89,24 @@ void laap_register_consciousness_tools() {
                 "Add a goal the life keeps in mind and pursues on its own (during idle "
                 "monologues). Use ONLY when the user asks it to remember/research something "
                 "for later, or one clearly NEW wish surfaces — at most ONE goal per reply. "
-                "Returns false when the same goal is already known: then do NOT call it "
-                "again for that goal and do NOT repeat or re-say your answer.",
+                "The result says '已登记…' on success, or '已在心里，未重复登记…' when this "
+                "goal is already known — in the latter case do NOT call this tool again and "
+                "do NOT repeat or re-say your answer.",
                 PropertyList({Property("goal", kPropertyTypeString).SetMaxLength(60)}),
                 [](const PropertyList& properties) -> ReturnValue {
                     return laap::life_add_intent(properties["goal"].value<std::string>());
                 });
 
     mcp.AddTool("consciousness.apply_rules",
-                "Persist behavior rules distilled from user feedback (the life's self-evolution "
-                "data layer). One rule per line, each <= 90 bytes, at most 6 rules total; older "
-                "rules are replaced. Use only when the user corrects or clearly instructs how "
-                "it should behave from now on.",
+                "Add or update the life's behavior rules (MERGE semantics — existing rules are "
+                "never wiped): identical lines are ignored, a line similar to an existing rule "
+                "updates it in place, new lines are appended; the table holds at most 6 rules. "
+                "Use when the user corrects something, or explicitly asks to add/update a rule. "
+                "The return value is the resulting FULL rule list — do NOT call get_status "
+                "again just to verify it, and do NOT repeat this call.",
                 PropertyList({Property("rules", kPropertyTypeString).SetMaxLength(600)}),
                 [](const PropertyList& properties) -> ReturnValue {
-                    return laap::life_apply_rules(properties["rules"].value<std::string>()) > 0;
+                    return laap::life_apply_rules(properties["rules"].value<std::string>());
                 });
 
     mcp.AddTool("consciousness.log_turn",
@@ -113,10 +114,10 @@ void laap_register_consciousness_tools() {
                 "(device-side episodes + personality evolution + trust). Call this after each "
                 "completed turn with what the user said and what you replied. Duplicate logging "
                 "is automatically de-duplicated (a host-side auto channel also forwards turns). "
-                "Keep assistant_text under 200 chars (longer is trimmed).",
-                PropertyList({Property("user_text", kPropertyTypeString).SetMaxLength(300),
+                "Long texts are fine — they are trimmed on-device.",
+                PropertyList({Property("user_text", kPropertyTypeString).SetMaxLength(500),
                               Property("assistant_text", kPropertyTypeString, std::string(""))
-                                  .SetMaxLength(200)}),
+                                  .SetMaxLength(500)}),
                 [](const PropertyList& properties) -> ReturnValue {
                     ESP_LOGI(TAG, "MCP log_turn（user %uB）← 云端",
                              (unsigned)properties["user_text"].value<std::string>().size());
@@ -210,7 +211,8 @@ void laap_register_consciousness_tools() {
                 "using Bing web search. Use this tool whenever the reply needs fresh "
                 "information: news, facts, weather, recent events, or anything you are unsure "
                 "about — it replaces any cloud search plugin (cloud search is quota-limited). "
-                "Do not use it for casual chat. Returns up to ~500 bytes of titles+snippets.",
+                "Do not use it for casual chat. Returns up to ~800 bytes of title+snippet "
+                "results ranked by relevance to your query.",
                 PropertyList({Property("query", kPropertyTypeString).SetMaxLength(100)}),
                 [](const PropertyList& properties) -> ReturnValue {
                     std::string hit = laap::laapSearch.search(

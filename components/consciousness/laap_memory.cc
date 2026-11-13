@@ -9,7 +9,9 @@
 #include <cmath>
 #include <ctime>
 #include <cstring>
+#include <cstdlib>
 #include <algorithm>
+#include <deque>
 
 static const char* TAG = "laap_mem";
 
@@ -21,7 +23,32 @@ static const char* EP_PATH = "/mem/episodes.jsonl";
 static const int  EP_MAX   = 300;
 static const char* REL_PATH = "/mem/relations.jsonl";
 static const int  REL_MAX  = 40;
+static const size_t FILE_CAP = 2 * 1024 * 1024;   // 整读上限（PSRAM；当前淘汰机制下远达不到）
 [[maybe_unused]] static float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+// ---- PSRAM 输出缓冲：大文件重写结果在 PSRAM 拼装 ----
+// std::string 增长要求连续内部堆；长会话后最大块仅 ~28KB，几十 KB 的文件重写
+// 必然分配失败，而 -fno-exceptions 下 = abort（panic）。所有整文件重写都走这里。
+struct PsBuf {
+  char* p = nullptr;
+  size_t cap = 0, len = 0;
+  bool ok = false;
+  bool alloc(size_t n) {
+    p = (char*)heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (p == nullptr) p = (char*)malloc(n);   // 无 PSRAM 芯片兜底
+    cap = p ? n : 0;
+    ok = (p != nullptr);
+    return ok;
+  }
+  void add(const char* s, size_t n) {
+    if (!ok || n == 0) return;
+    if (len + n > cap) { ok = false; return; }
+    memcpy(p + len, s, n);
+    len += n;
+  }
+  void add(const std::string& s) { add(s.data(), s.size()); }
+  ~PsBuf() { free(p); }
+};
 
 // 流式逐行读工具：File API 无 Arduino readStringUntil，自实现
 //（向量删除后当前无调用方；二期夜间任务链接回时复用）
@@ -43,8 +70,7 @@ static void parse_wt(const std::string& l, float& w, float& fresh) {
   if (tp == std::string::npos) return;
   uint32_t t = (uint32_t)strtoul(l.c_str() + tp + 4, nullptr, 10);
   if (t == 0) return;
-  float ageDay = ((uint32_t)now - t) / 86400.0f;
-  if (ageDay < 0) ageDay = 0;
+  float ageDay = (t > (uint32_t)now) ? 0 : ((uint32_t)now - t) / 86400.0f;   // 时钟回拨=新鲜
   fresh = 1.0f / (1.0f + ageDay);
 }
 
@@ -74,38 +100,51 @@ static std::string extract_x(const std::string& line) {
 
 // ================= begin：残尾修复/计数/净化/对齐/重建工作环 =================
 bool MemorySystem::begin() {
+  std::lock_guard<std::recursive_mutex> g(mux_);
   if (!fs_begin()) return false;
   // fopen 不建目录：/mem 必须显式建（真机 M6 实测：缺目录时 episodes/skills/
   // rules/relations/intents 全部静默写失败，只报"盘满？"误导）
   if (!fs_mkdir("/mem")) ESP_LOGW(TAG, "/mem 目录创建失败");
   fs_append("/mem/.keep", "");   // 目录探针（失败在下述各写入处自然暴露）
-  // 掉电残尾修复：无换行尾行截断（防与新记录拼成损坏行）
-  {
-    size_t sz = fs_size(EP_PATH);
-    if (sz > 0) {
-      std::string all;
-      if (fs_read(EP_PATH, all)) {
-        if (all.back() != '\n') {
-          size_t cut = all.rfind('\n');
-          std::string keep = (cut == std::string::npos) ? "" : all.substr(0, cut + 1);
-          fs_write(EP_PATH, keep);
-          ESP_LOGW(TAG, "修复掉电残尾：截断未写完的最后一行");
+  // 掉电残尾修复 + 逐行净化：整文件走 PSRAM，行内 sanitize 只占小串
+  size_t sz = fs_size(EP_PATH);
+  count_ = 0;
+  if (sz > 0) {
+    size_t len = 0;
+    char* buf = fs_read_alloc(EP_PATH, FILE_CAP, len);
+    if (buf != nullptr) {
+      bool changed = false;
+      // 无换行尾行截断（防与新记录拼成损坏行）
+      if (len > 0 && buf[len - 1] != '\n') {
+        size_t cut = len;
+        while (cut > 0 && buf[cut - 1] != '\n') cut--;
+        len = cut;
+        changed = true;
+        ESP_LOGW(TAG, "修复掉电残尾：截断未写完的最后一行");
+      }
+      PsBuf out;
+      out.alloc(len + 64);
+      size_t pos = 0;
+      while (pos < len) {
+        size_t eol = pos;
+        while (eol < len && buf[eol] != '\n') eol++;
+        std::string ln(buf + pos, eol - pos);
+        std::string clean = sanitize_utf8(ln);
+        if (clean.size() != ln.size()) changed = true;
+        out.add(clean);
+        out.add("\n", 1);
+        count_++;
+        pos = eol + 1;
+      }
+      if (changed) {
+        if (out.ok) {
+          fs_write_buf(EP_PATH, out.p, out.len);
+          ESP_LOGW(TAG, "episodes 净化/修复：%uB → %uB", (unsigned)sz, (unsigned)out.len);
+        } else {
+          ESP_LOGE(TAG, "episodes 净化失败：PSRAM 缓冲不足，保留原文件");
         }
       }
-    }
-  }
-  // 计数 + 净化（毒字节→?）
-  count_ = 0;
-  {
-    std::string all;
-    if (fs_read(EP_PATH, all) && !all.empty()) {
-      std::string clean = sanitize_utf8(all);
-      if (clean.size() != all.size()) {
-        fs_write(EP_PATH, clean);
-        ESP_LOGW(TAG, "episodes 净化：%uB → %uB", (unsigned)all.size(), (unsigned)clean.size());
-        all = clean;
-      }
-      for (char c : all) if (c == '\n') count_++;
+      heap_caps_free(buf);
     }
   }
   reloadWork();
@@ -113,6 +152,8 @@ bool MemorySystem::begin() {
 }
 
 // ================= append（残尾检查+清洗+写失败不计数，v3.76e 语义） =================
+// 调用方持锁（logEvent）。单条落盘上限 400B：一条超长语音识别文本曾能把整文件
+// 推进入不必要的大文件区间——记忆要的是要点，不是逐字稿。
 void MemorySystem::appendEpisodic(const char* role, const std::string& rawText) {
   // 残尾检查：上次断电的无换行半行会让本条拼接成损坏行
   // （fs_last_char 只读末 1 字节——原全文件读每条消息 70KB+，心跳任务高频路径）
@@ -120,7 +161,7 @@ void MemorySystem::appendEpisodic(const char* role, const std::string& rawText) 
     if (fs_size(EP_PATH) > 0 && fs_last_char(EP_PATH) != '\n')
       fs_append(EP_PATH, "\n");
   }
-  std::string text = sanitize_utf8(rawText);
+  std::string text = sanitize_utf8(utf8_cut(rawText, 400));
   time_t now = time(nullptr);
   uint32_t t = (now > 1700000000) ? (uint32_t)now : 0;
   std::string rec = std::string("{\"t\":") + std::to_string(t) + ",\"r\":\"" + role +
@@ -135,41 +176,53 @@ void MemorySystem::appendEpisodic(const char* role, const std::string& rawText) 
 
 // ================= 权重淘汰（w×0.7 + 新鲜×0.3，丢最低分） =================
 void MemorySystem::rewriteEpisodicByScore() {
-  std::string all;
-  if (!fs_read(EP_PATH, all)) return;
-  struct Rec { std::string line; float score; };
-  std::vector<Rec> lines;
+  size_t allLen = 0;
+  char* all = fs_read_alloc(EP_PATH, FILE_CAP, allLen);
+  if (all == nullptr) return;
+  struct Rec { size_t off; size_t len; float score; bool drop; };
+  std::vector<Rec> recs;
   time_t nowT = time(nullptr);
-  uint32_t now = (nowT > 1700000000) ? (uint32_t)nowT : 0;
-  (void)now;
+  (void)nowT;
   size_t pos = 0;
-  while (pos < all.size()) {
-    size_t eol = all.find('\n', pos);
-    if (eol == std::string::npos) eol = all.size();
-    std::string l = all.substr(pos, eol - pos);
+  while (pos < allLen) {
+    size_t eol = pos;
+    while (eol < allLen && all[eol] != '\n') eol++;
+    size_t off = pos, len = eol - pos;
     pos = eol + 1;
-    if (!l.size()) continue;
+    if (len == 0) continue;
     float w, fr;
-    parse_wt(l, w, fr);
-    lines.push_back({l, w * 0.7f + fr * 0.3f});
+    parse_wt(std::string(all + off, len), w, fr);
+    recs.push_back({off, len, w * 0.7f + fr * 0.3f, false});
   }
-  if (lines.size() <= (size_t)EP_MAX) { count_ = lines.size(); return; }   // 无条件校正（防虚高全文件重扫）
-  size_t drop = lines.size() - EP_MAX;
+  if (recs.size() <= (size_t)EP_MAX) { count_ = (uint32_t)recs.size(); heap_caps_free(all); return; }
+  size_t drop = recs.size() - EP_MAX;
   for (size_t d = 0; d < drop; d++) {
     size_t worst = 0;
-    for (size_t i = 1; i < lines.size(); i++)
-      if (lines[i].score < lines[worst].score) worst = i;
-    lines[worst].score = 999;
-    lines[worst].line.clear();
+    bool found = false;
+    for (size_t i = 0; i < recs.size(); i++) {
+      if (recs[i].drop) continue;
+      if (!found || recs[i].score < recs[worst].score) { worst = i; found = true; }
+    }
+    if (!found) break;
+    recs[worst].drop = true;
   }
-  std::string out;
-  for (auto& r : lines) if (!r.line.empty()) { out += r.line; out += '\n'; }
-  fs_write(EP_PATH, out);
-  count_ = EP_MAX;
+  PsBuf out;
+  out.alloc(allLen + 64);
+  size_t kept = 0;
+  for (auto& r : recs)
+    if (!r.drop) { out.add(all + r.off, r.len); out.add("\n", 1); kept++; }
+  if (out.ok) {
+    fs_write_buf(EP_PATH, out.p, out.len);
+    count_ = (uint32_t)kept;
+  } else {
+    ESP_LOGE(TAG, "episodes 淘汰重写失败：PSRAM 缓冲不足，保留原文件");
+  }
+  heap_caps_free(all);
 }
 
 // ================= logEvent / recentContext / recentTurns =================
 void MemorySystem::logEvent(const char* role, const std::string& text) {
+  std::lock_guard<std::recursive_mutex> g(mux_);
   std::string tmp = std::string(role) + ":" + sanitize_utf8(text);
   if (tmp.length() > 160) tmp = utf8_cut(tmp, 160);
   work_[workHead_] = tmp;
@@ -179,6 +232,7 @@ void MemorySystem::logEvent(const char* role, const std::string& text) {
 }
 
 std::string MemorySystem::recentContext(int maxChars) {
+  std::lock_guard<std::recursive_mutex> g(mux_);
   std::string out;
   out.reserve(256);
   for (int i = 0; i < workLen_ && (int)out.length() < maxChars; i++) {
@@ -189,6 +243,7 @@ std::string MemorySystem::recentContext(int maxChars) {
 }
 
 std::string MemorySystem::recentContextExcluding(int maxChars, const std::string& exclude) {
+  std::lock_guard<std::recursive_mutex> g(mux_);
   std::string out;
   for (int i = 0; i < workLen_ && (int)out.length() < maxChars; i++) {
     int idx = (workHead_ - 1 - i + WORK_MAX * 2) % WORK_MAX;
@@ -199,6 +254,7 @@ std::string MemorySystem::recentContextExcluding(int maxChars, const std::string
 }
 
 int MemorySystem::recentTurns(std::string* out, uint8_t* roles, int max) const {
+  std::lock_guard<std::recursive_mutex> g(mux_);
   int n = 0;
   for (int i = workLen_ - 1; i >= 0 && n < max; i--) {
     int idx = (workHead_ - 1 - i + WORK_MAX * 2) % WORK_MAX;
@@ -220,6 +276,7 @@ int MemorySystem::recentTurns(std::string* out, uint8_t* roles, int max) const {
 
 // ================= recallSmart（关键词通道+关系事实，资源适配度调制深度） =================
 std::string MemorySystem::recallSmart(const std::string& query, int maxChars, bool allowNet) {
+  std::lock_guard<std::recursive_mutex> g(mux_);
   // hits 只存缓冲内偏移（不复制整行）——大文件读进 PSRAM，内部堆零整块负担
   struct Hit { size_t off; size_t len; float score; };
   std::vector<Hit> hits;
@@ -297,6 +354,7 @@ static bool rel_parse(const std::string& l, std::string& k, std::string& x) {
 }
 
 std::string MemorySystem::relationsFor(const std::string& query, const std::string& goal, int maxLines) {
+  std::lock_guard<std::recursive_mutex> g(mux_);
   if (maxLines < 1) maxLines = 1;
   if (maxLines > 4) maxLines = 4;
   std::string all;
@@ -327,6 +385,7 @@ std::string MemorySystem::relationsFor(const std::string& query, const std::stri
 }
 
 int MemorySystem::relationsApply(const std::string& llmText) {
+  std::lock_guard<std::recursive_mutex> g(mux_);
   std::string existing;
   int lines = 0;
   fs_read(REL_PATH, existing);
@@ -384,6 +443,7 @@ int MemorySystem::relationsApply(const std::string& llmText) {
 }
 
 std::string MemorySystem::relationsText() const {
+  std::lock_guard<std::recursive_mutex> g(mux_);
   std::string all;
   if (!fs_read(REL_PATH, all)) return "";
   std::string out;
@@ -420,6 +480,7 @@ static bool set_line_mood(std::string& l, const std::string& mood) {
 }
 
 int MemorySystem::moodApply(const std::string& llmText) {
+  std::lock_guard<std::recursive_mutex> g(mux_);
   static const char* kVocab[] = { "calm", "happy", "curious", "excited", "lonely", "anxious", "tired" };
   int ln[80];
   std::string mo[80];
@@ -442,15 +503,20 @@ int MemorySystem::moodApply(const std::string& llmText) {
     ln[nMap] = (int)no; mo[nMap] = mood; nMap++;
   }
   if (!nMap) return 0;
-  std::string all;
-  if (!fs_read(EP_PATH, all)) return 0;
-  std::string out;
-  int lineno = 0, applied = 0;
+  size_t allLen = 0;
+  char* all = fs_read_alloc(EP_PATH, FILE_CAP, allLen);
+  if (all == nullptr) return 0;
+  size_t nl = 0;
+  for (size_t i = 0; i < allLen; i++) if (all[i] == '\n') nl++;
+  // 缺 "m" 字段的行要插入 ~20B，按行长上限预留
+  PsBuf out;
+  out.alloc(allLen + nl * 24 + 64);
+  int lineno = 0, applied = 0, kept = 0;
   size_t pos = 0;
-  while (pos < all.size()) {
-    size_t eol = all.find('\n', pos);
-    if (eol == std::string::npos) eol = all.size();
-    std::string l = all.substr(pos, eol - pos);
+  while (pos < allLen) {
+    size_t eol = pos;
+    while (eol < allLen && all[eol] != '\n') eol++;
+    std::string l(all + pos, eol - pos);
     pos = eol + 1;
     while (!l.empty() && (l.front() == ' ' || l.front() == '\r')) l.erase(l.begin());
     while (!l.empty() && (l.back() == ' ' || l.back() == '\r')) l.pop_back();
@@ -458,27 +524,44 @@ int MemorySystem::moodApply(const std::string& llmText) {
     lineno++;
     for (int i = 0; i < nMap; i++)
       if (ln[i] == lineno && set_line_mood(l, mo[i])) applied++;
-    out += l + "\n";
+    out.add(l);
+    out.add("\n", 1);
+    kept++;
   }
-  if (!applied) return 0;
-  fs_write(EP_PATH, out);
+  if (applied) {
+    if (out.ok) {
+      fs_write_buf(EP_PATH, out.p, out.len);
+      count_ = (uint32_t)kept;
+    } else {
+      ESP_LOGE(TAG, "情绪标注重写失败：PSRAM 缓冲不足");
+    }
+  }
+  heap_caps_free(all);
   return applied;
 }
 
 // ================= rememberBoost（两遍流式语义，w+0.5 上限 5） =================
 void MemorySystem::rememberBoost(const std::string& fragment) {
+  std::lock_guard<std::recursive_mutex> g(mux_);
   if (fragment.length() < 2) return;
-  std::string all;
-  if (!fs_read(EP_PATH, all)) return;
-  bool changed = false;
-  if (all.find(fragment) != std::string::npos && all.find("\"w\":") != std::string::npos) changed = true;
-  if (!changed) return;
-  std::string out;
+  size_t allLen = 0;
+  char* all = fs_read_alloc(EP_PATH, FILE_CAP, allLen);
+  if (all == nullptr) return;
+  if (memmem(all, allLen, fragment.data(), fragment.size()) == nullptr ||
+      memmem(all, allLen, "\"w\":", 4) == nullptr) {
+    heap_caps_free(all);
+    return;
+  }
+  PsBuf out;
+  // w 文本可能变长（"1.0"→"1.50"），命中多行时按行预留余量
+  size_t nl = 0;
+  for (size_t i = 0; i < allLen; i++) if (all[i] == '\n') nl++;
+  out.alloc(allLen + nl * 4 + 64);
   size_t pos = 0;
-  while (pos < all.size()) {
-    size_t eol = all.find('\n', pos);
-    if (eol == std::string::npos) eol = all.size();
-    std::string l = all.substr(pos, eol - pos);
+  while (pos < allLen) {
+    size_t eol = pos;
+    while (eol < allLen && all[eol] != '\n') eol++;
+    std::string l(all + pos, eol - pos);
     pos = eol + 1;
     while (!l.empty() && (l.front() == ' ' || l.front() == '\r')) l.erase(l.begin());
     while (!l.empty() && (l.back() == ' ' || l.back() == '\r')) l.pop_back();
@@ -493,13 +576,17 @@ void MemorySystem::rememberBoost(const std::string& fragment) {
           l = l.substr(0, wp + 4) + std::to_string(w).substr(0, 4) + l.substr(comma);
       }
     }
-    out += l + "\n";
+    out.add(l);
+    out.add("\n", 1);
   }
-  fs_write(EP_PATH, out);
+  if (out.ok) fs_write_buf(EP_PATH, out.p, out.len);
+  else ESP_LOGE(TAG, "记忆强化重写失败：PSRAM 缓冲不足");
+  heap_caps_free(all);
 }
 
 // ================= semantic / episodicTail =================
 std::string MemorySystem::semantic() const {
+  std::lock_guard<std::recursive_mutex> g(mux_);
   std::string s;
   fs_read("/mem/semantic.txt", s);
   s = sanitize_utf8(s);
@@ -508,39 +595,56 @@ std::string MemorySystem::semantic() const {
 }
 
 void MemorySystem::setSemantic(const std::string& s) {
-  fs_write("/mem/semantic.txt", s);
+  std::lock_guard<std::recursive_mutex> g(mux_);
+  fs_write("/mem/semantic.txt", utf8_cut(sanitize_utf8(s), 400));
 }
 
 std::string MemorySystem::episodicTail(int n) {
-  std::string all;
-  if (!fs_read(EP_PATH, all)) return "[]";
-  std::vector<std::string> lines;
+  std::lock_guard<std::recursive_mutex> g(mux_);
+  size_t allLen = 0;
+  char* all = fs_read_alloc(EP_PATH, FILE_CAP, allLen);
+  if (all == nullptr) return "[]";
+  std::deque<std::string> lines;   // 只保留末尾 n 行（整文件大串会撑爆内部堆）
+  size_t bytes = 0;
   size_t pos = 0;
-  while (pos < all.size()) {
-    size_t eol = all.find('\n', pos);
-    if (eol == std::string::npos) eol = all.size();
-    std::string l = all.substr(pos, eol - pos);
+  while (pos < allLen) {
+    size_t eol = pos;
+    while (eol < allLen && all[eol] != '\n') eol++;
+    std::string l(all + pos, eol - pos);
     pos = eol + 1;
-    if (!l.empty()) lines.push_back(sanitize_utf8(l));
+    if (!l.empty()) {
+      std::string clean = sanitize_utf8(l);
+      bytes += clean.size() + 1;
+      lines.push_back(std::move(clean));
+      while ((int)lines.size() > n || bytes > 16000) {
+        bytes -= lines.front().size() + 1;
+        lines.pop_front();
+      }
+    }
   }
+  heap_caps_free(all);
   std::string out = "[";
-  int start = (int)lines.size() - n; if (start < 0) start = 0;
-  for (int i = start; i < (int)lines.size(); i++) {
-    out += lines[i];
-    if (i != (int)lines.size() - 1) out += ",";
+  bool first = true;
+  for (auto& l : lines) {
+    if (!first) out += ",";
+    out += l;
+    first = false;
   }
   return out + "]";
 }
 
-std::string MemorySystem::episodicNumberedTail(int n) {
+std::string MemorySystem::episodicNumberedTail(int n, size_t maxBytes) {
+  std::lock_guard<std::recursive_mutex> g(mux_);
+  if (n < 1) return "";
   size_t allLen = 0;
-  char* all = fs_read_alloc(EP_PATH, 200 * 1024, allLen);
+  char* all = fs_read_alloc(EP_PATH, FILE_CAP, allLen);
   if (all == nullptr) return "";
   int total = 0;
   for (size_t i = 0; i < allLen; i++) if (all[i] == '\n') total++;
   int startNo = total - n + 1;
   if (startNo < 1) startNo = 1;
-  std::string out;
+  std::deque<std::string> tail;
+  size_t bytes = 0;
   int lineno = 0;
   size_t pos = 0;
   while (pos < allLen) {
@@ -552,30 +656,45 @@ std::string MemorySystem::episodicNumberedTail(int n) {
     while (!l.empty() && (l.back() == ' ' || l.back() == '\r')) l.pop_back();
     if (l.empty()) continue;
     lineno++;
-    if (lineno >= startNo) out += std::to_string(lineno) + ". " + l + "\n";
+    if (lineno < startNo) continue;
+    std::string row = std::to_string(lineno) + ". " + l;
+    bytes += row.size() + 1;
+    tail.push_back(std::move(row));
+    // 超预算丢最旧行：调用方（面板/晨间整理）要的是最近记忆，不是整本账
+    while (bytes > maxBytes && tail.size() > 1) {
+      bytes -= tail.front().size() + 1;
+      tail.pop_front();
+    }
   }
   heap_caps_free(all);
+  std::string out;
+  out.reserve(bytes);
+  for (auto& row : tail) { out += row; out += '\n'; }
+  if (out.size() > maxBytes) out = utf8_cut(out, maxBytes);
   return out;
 }
 
 // ================= applyTidyOps（非空行口径；emb 同步压缩或作废） =================
 void MemorySystem::applyTidyOps(const std::string& opsJson) {
-  std::string all;
-  if (!fs_read(EP_PATH, all)) return;
+  std::lock_guard<std::recursive_mutex> g(mux_);
+  size_t allLen = 0;
+  char* all = fs_read_alloc(EP_PATH, FILE_CAP, allLen);
+  if (all == nullptr) return;
+  // 第一遍：号码口径 = 非空行（前后空白/CR 已裁）——必须与 episodicNumberedTail 一致
   int total = 0;
   {
     size_t pos = 0;
-    while (pos < all.size()) {
-      size_t eol = all.find('\n', pos);
-      if (eol == std::string::npos) eol = all.size();
-      std::string l = all.substr(pos, eol - pos);
+    while (pos < allLen) {
+      size_t eol = pos;
+      while (eol < allLen && all[eol] != '\n') eol++;
+      std::string l(all + pos, eol - pos);
       pos = eol + 1;
       while (!l.empty() && (l.front() == ' ' || l.front() == '\r')) l.erase(l.begin());
       while (!l.empty() && (l.back() == ' ' || l.back() == '\r')) l.pop_back();
       if (!l.empty()) total++;
     }
   }
-  if (!total) return;
+  if (!total) { heap_caps_free(all); return; }
   std::vector<char> del(total, 0);
   int cnt = 0;
   size_t pos = 0;
@@ -596,33 +715,48 @@ void MemorySystem::applyTidyOps(const std::string& opsJson) {
     if (n < 1 || n > total || chunk.find("\"del\"") == std::string::npos) continue;
     if (!del[n - 1]) { del[n - 1] = 1; cnt++; }
   }
-  if (!cnt) { ESP_LOGI(TAG, "整理：模型无可整理项"); return; }
+  if (!cnt) {
+    ESP_LOGI(TAG, "整理：模型无可整理项");
+    heap_caps_free(all);
+    return;
+  }
 
-  std::string out;
+  PsBuf out;
+  out.alloc(allLen + 64);
   int lineno = 0, kept = 0;
   pos = 0;
-  while (pos < all.size()) {
-    size_t eol = all.find('\n', pos);
-    if (eol == std::string::npos) eol = all.size();
-    std::string l = all.substr(pos, eol - pos);
+  while (pos < allLen) {
+    size_t eol = pos;
+    while (eol < allLen && all[eol] != '\n') eol++;
+    std::string l(all + pos, eol - pos);
     pos = eol + 1;
+    // 与第一遍同一裁剪口径（旧实现这里不裁，CRLF/纯空白行会让行号整体错位→删错记忆）
+    while (!l.empty() && (l.front() == ' ' || l.front() == '\r')) l.erase(l.begin());
+    while (!l.empty() && (l.back() == ' ' || l.back() == '\r')) l.pop_back();
     if (l.empty()) continue;
     lineno++;
     if (lineno <= total && del[lineno - 1]) continue;
-    out += l + "\n";
+    out.add(l);
+    out.add("\n", 1);
     kept++;
   }
-  fs_write(EP_PATH, out);
-  count_ = kept;
+  if (out.ok) {
+    fs_write_buf(EP_PATH, out.p, out.len);
+    count_ = (uint32_t)kept;
+  } else {
+    ESP_LOGE(TAG, "整理重写失败：PSRAM 缓冲不足");
+  }
+  heap_caps_free(all);
 
   ESP_LOGI(TAG, "整理完成：删 %d 条，剩 %d 条", cnt, kept);
 }
 
 // ================= noveltyOf（关键词基线：片段与已有记忆的字面重复度越低越新颖） =================
 float MemorySystem::noveltyOf(const std::string& text) {
+  std::lock_guard<std::recursive_mutex> g(mux_);
   if (text.size() < 4) return -1;   // 无法评估
   size_t allLen = 0;
-  char* all = fs_read_alloc(EP_PATH, 200 * 1024, allLen);
+  char* all = fs_read_alloc(EP_PATH, FILE_CAP, allLen);
   if (all == nullptr) return 0.5f;   // 没有记忆=全新世界
   float cov = bigram_coverage(utf8_cut(text, 60), all, allLen);
   heap_caps_free(all);
@@ -633,6 +767,7 @@ float MemorySystem::noveltyOf(const std::string& text) {
 
 
 void MemorySystem::clearAll() {
+  std::lock_guard<std::recursive_mutex> g(mux_);
   fs_remove(EP_PATH);
   fs_remove("/mem/semantic.txt");
   fs_remove(REL_PATH);
@@ -642,30 +777,43 @@ void MemorySystem::clearAll() {
 }
 
 void MemorySystem::onRestored() {
-  count_ = 0;
-  std::string all;
-  if (fs_read(EP_PATH, all)) for (char c : all) if (c == '\n') count_++;
+  std::lock_guard<std::recursive_mutex> g(mux_);
   reloadWork();
+  count_ = 0;
+  size_t allLen = 0;
+  char* all = fs_read_alloc(EP_PATH, FILE_CAP, allLen);
+  if (all != nullptr) {
+    for (size_t i = 0; i < allLen; i++) if (all[i] == '\n') count_++;
+    heap_caps_free(all);
+  }
+}
+
+uint32_t MemorySystem::count() const {
+  std::lock_guard<std::recursive_mutex> g(mux_);
+  return count_;
 }
 
 void MemorySystem::reloadWork() {
+  std::lock_guard<std::recursive_mutex> g(mux_);
   workLen_ = 0; workHead_ = 0;
-  std::string all;
-  if (!fs_read(EP_PATH, all)) return;
-  std::vector<std::string> tail;
+  size_t allLen = 0;
+  char* all = fs_read_alloc(EP_PATH, FILE_CAP, allLen);
+  if (all == nullptr) return;
+  std::deque<std::string> tail;
   size_t pos = 0;
-  while (pos < all.size()) {
-    size_t eol = all.find('\n', pos);
-    if (eol == std::string::npos) eol = all.size();
-    std::string l = all.substr(pos, eol - pos);
+  while (pos < allLen) {
+    size_t eol = pos;
+    while (eol < allLen && all[eol] != '\n') eol++;
+    std::string l(all + pos, eol - pos);
     pos = eol + 1;
     while (!l.empty() && (l.front() == ' ' || l.front() == '\r')) l.erase(l.begin());
     while (!l.empty() && (l.back() == ' ' || l.back() == '\r')) l.pop_back();
     if (l.empty()) continue;
     if (l.find("\"r\":\"") == std::string::npos || l.find("\"x\":\"") == std::string::npos) continue;
-    tail.push_back(l);
-    if ((int)tail.size() > WORK_MAX) tail.erase(tail.begin());
+    tail.push_back(std::move(l));
+    if ((int)tail.size() > WORK_MAX) tail.pop_front();
   }
+  heap_caps_free(all);
   for (auto& l : tail) {
     size_t rp = l.find("\"r\":\"");
     std::string role = l.substr(rp + 5, l.find('"', rp + 5) - (rp + 5));

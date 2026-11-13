@@ -10,34 +10,41 @@ std::string sanitize_utf8(const std::string& s) {
   out.reserve(s.length());
   size_t i = 0;
   const size_t n = s.length();
+  static const unsigned kMask[4] = {0x7F, 0x1F, 0x0F, 0x07};
   while (i < n) {
     unsigned char c = (unsigned char)s[i];
     int need;
     bool reject = false;
     if (c < 0x80) need = 0;
-    else if (c == 0xC0 || c == 0xC1) { reject = true; need = 0; }   // 过长编码
-    else if ((c & 0xE0) == 0xC0) need = 1;
-    else if ((c & 0xF0) == 0xE0) need = 2;
-    else if (c == 0xF0)          need = 3;
-    else if (c == 0xF4)          need = 3;
-    else if ((c & 0xF8) == 0xF0) { reject = true; need = 3; }       // F5-FF 非法
-    else { i++; continue; }                                          // 孤立续字节
+    else if ((c & 0xC0) == 0x80) { i++; continue; }   // 孤立续字节：直接丢弃
+    else if (c < 0xC2) { reject = true; need = 0; }   // C0/C1 过长编码
+    else if (c < 0xE0) need = 1;
+    else if (c < 0xF0) need = 2;
+    else if (c < 0xF5) need = 3;
+    else if (c <= 0xF7) { reject = true; need = 3; }  // F5-F7 超出 U+10FFFF
+    else { i++; continue; }                            // F8-FF 非法首字节：丢 1 字节
     bool ok = !reject && (i + (size_t)need < n);
-    unsigned cp = 0;
     for (int k = 1; ok && k <= need; k++)
       if (((unsigned char)s[i + k] & 0xC0) != 0x80) ok = false;
+    unsigned cp = 0;
     if (ok) {
-      // 解码码点（原始：need==0 时 cp=c）
-      cp = c & (unsigned)(0x7F >> (need == 0 ? 7 : need));
-      for (int k = 1; k <= need; k++) cp = (cp << 6) | ((unsigned char)s[i + k] & 0x3F);
-      if (cp == 0xFFFE || cp == 0xFFFF || (cp >= 0xD800 && cp <= 0xDFFF)) ok = false;   // 非字符
+      if (need == 0) cp = c;
+      else {
+        cp = c & kMask[need];
+        for (int k = 1; k <= need; k++) cp = (cp << 6) | ((unsigned char)s[i + k] & 0x3F);
+      }
+      // 过长编码 / 代理区 / 非字符 / 超范围
+      if ((need == 1 && cp < 0x80) || (need == 2 && cp < 0x800) ||
+          (need == 3 && cp < 0x10000) || cp > 0x10FFFF ||
+          cp == 0xFFFE || cp == 0xFFFF || (cp >= 0xD800 && cp <= 0xDFFF))
+        ok = false;
     }
     if (ok) {
       out.append(s, i, need + 1);
       i += need + 1;
     } else {
       out += "?";   // 替换符用 ?（原实现同款：不用 U+FFFD 防再次中毒）
-      i += need + 1;
+      i += (need == 0) ? 1 : (size_t)need + 1;
     }
   }
   return out;
