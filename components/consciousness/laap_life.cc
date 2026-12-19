@@ -21,6 +21,7 @@
 #include <time.h>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <deque>
 #include <utility>
@@ -547,7 +548,7 @@ static std::string lessons_line() {
   std::string out;
   for (int i = 0; i < s_lessonN && out.size() < 200; i++) {
     if (!out.empty()) out += "；";
-    out += s_lessons[i].state == 1 ? "已证实:" : "候选:";
+    out += (s_lessons[i].state == 1) ? "已证实:" : "候选:";
     out += utf8_cut(s_lessons[i].text, 40);
   }
   return out;
@@ -576,8 +577,14 @@ static void rhythm_load() {
 static void rhythm_save(bool force) {
   if (!s_hourDirty) return;
   uint32_t nowMs = laap_millis();
-  if (!force && s_lastHourSaveMs != 0 && nowMs - s_lastHourSaveMs < 1800000UL)
-    return;   // 30 分钟一次的落盘节流
+  // 30 分钟节流（s_lastHourSaveMs==0 也节流：重启后首拍脏标记就能触发，
+  // 放行会让节流失效——首拍记下基准，下个 30 分钟才真正落盘）
+  if (s_lastHourSaveMs != 0 && !force && nowMs - s_lastHourSaveMs < 1800000UL)
+    return;
+  if (s_lastHourSaveMs == 0 && !force) {
+    s_lastHourSaveMs = nowMs;
+    return;
+  }
   std::string out;
   for (int i = 0; i < 24; i++) {
     out += std::to_string((unsigned)s_ownerHour[i]);
@@ -723,12 +730,21 @@ static std::string soul_council(bool& proceed) {
   return line;
 }
 
-// 主人确认提案的口令（拒绝模糊匹配：必须明确表达"可以/接受"）
+// 主人确认提案的口令（整句锚点匹配防误触发："可以做这个吗？"这类疑问句、
+// "我想想可以做这个吗"的犹豫句都不该确认——要求命中短语且其后无"吗/？"）
 static bool is_goal_accept(const std::string& t) {
   static const char* k[] = {"接受这个目标", "接受目标", "就做这个", "这个目标可以",
                             "同意这个目标", "可以做这个", nullptr};
-  for (int i = 0; k[i]; i++)
-    if (t.find(k[i]) != std::string::npos) return true;
+  for (int i = 0; k[i]; i++) {
+    size_t p = t.find(k[i]);
+    if (p == std::string::npos) continue;
+    std::string tail = t.substr(p + strlen(k[i]));
+    if (tail.find("吗") != std::string::npos || tail.find("？") != std::string::npos ||
+        tail.find("?") != std::string::npos || tail.find("再") != std::string::npos ||
+        tail.find("别") != std::string::npos || tail.find("不") != std::string::npos)
+      continue;   // 疑问/拒绝/暂缓语义：不确认
+    return true;
+  }
   return false;
 }
 
@@ -1333,8 +1349,10 @@ static void life_task(void*) {
         if (!s_pendingSay.empty())
           snap += ",\"pending_say\":\"" + json_escape(s_pendingSay) + "\"";
         // 节奏参数外带（云端回答"你多久说一次话"的依据；tune 调参前先看现值）
+        // 注意：idle 两个参数控制的是静默**内省**节奏（不出声）；出声节奏只由
+        // 表达冷却+主人静默+静音窗决定
         char rhy[128];
-        snprintf(rhy, sizeof(rhy), ",\"rhythm\":\"表达冷却%um 独白%u-%um 静音%d-%d点 息屏%um\"",
+        snprintf(rhy, sizeof(rhy), ",\"rhythm\":\"表达冷却%um 内省%u-%um 静音%d-%d点 息屏%um\"",
                  (unsigned)cfg.expressCdMin, (unsigned)cfg.idleSilenceMin,
                  (unsigned)cfg.idleEveryMin, cfg.quietStart, cfg.quietEnd,
                  (unsigned)cfg.screenOffMin);
@@ -1440,7 +1458,7 @@ void life_start() {
   }
   imuInit();
   // NVS 节奏配置摘要（查看入口：串口开机日志；修改走 consciousness.tune）
-  ESP_LOGI(TAG, "节奏配置（NVS）：表达冷却%um 独白静默%um 独白间隔%um 静音窗%d-%d点 息屏%um",
+  ESP_LOGI(TAG, "节奏配置（NVS）：表达冷却%um 内省静默%um 内省间隔%um 静音窗%d-%d点 息屏%um",
            (unsigned)cfg.expressCdMin, (unsigned)cfg.idleSilenceMin,
            (unsigned)cfg.idleEveryMin, cfg.quietStart, cfg.quietEnd,
            (unsigned)cfg.screenOffMin);

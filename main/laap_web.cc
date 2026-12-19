@@ -127,7 +127,7 @@ function renderHeap(s){
  $('heap').innerHTML=h}
 async function loadHeap(){const s=JSON.parse(await j('/api/status'));renderHeap(s)}
 async function loadCfg(){const c=JSON.parse(await j('/api/config'));let h='';
- for(const[k,lab]of[['express_cd_min','表达冷却（分）'],['idle_silence_min','独白静默（分）'],['idle_every_min','独白间隔（分）'],['quiet_start','静音窗起（时）'],['quiet_end','静音窗止（时）'],['screen_off_min','息屏（分）']])
+ for(const[k,lab]of[['express_cd_min','表达冷却（分）'],['idle_silence_min','内省静默（分）'],['idle_every_min','内省间隔（分）'],['quiet_start','静音窗起（时）'],['quiet_end','静音窗止（时）'],['screen_off_min','息屏（分）']])
   h+='<label>'+lab+'<input id="c_'+k+'" type="number" value="'+c[k]+'"></label>';
  $('cfg').innerHTML=h}
 async function saveCfg(){const fd=new URLSearchParams();

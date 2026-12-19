@@ -14,8 +14,9 @@
 //   consciousness.goal_context          目标板（状态/进展/下一步，只读）
 //   consciousness.goal_update           写回目标进展/下一步/受阻/完成（推进闭环）
 //   consciousness.propose_goal          云端提案新目标（候选区，主人确认后入板）
-//   consciousness.tune         节奏调参（表达冷却/独白/静音窗/息屏，NVS 持久化）
+//   consciousness.tune         节奏调参（表达冷却/内省/静音窗/息屏，NVS 持久化）
 //   self.web_search            设备侧联网搜索（必应 RSS；零云配额零 Key）
+// 命名说明：idle_* 两个参数控制静默**内省**节奏（2026-11-13 独白静默化后不出声）
 // 线程契约：所有回调只走 laap_life 的队列/快照接口（单一写者=心跳任务）；
 // web_search 例外：就地同步 HTTP（协议任务本来就同步等工具结果，相机工具同模式）
 // ============================================================
@@ -252,12 +253,13 @@ void laap_register_consciousness_tools() {
                 "reboots). Every parameter is optional — omit it (or pass -1) to keep the "
                 "current value. express_cd_min: minimum minutes between spontaneous expressions "
                 "(0-240, 0 = no cooldown). idle_silence_min: quiet minutes before it may start "
-                "a monologue (0-1440). idle_every_min: minutes between monologues (0-1440, "
-                "0 = monologue off). quiet_start / quiet_end: quiet hours 0-23 when it never "
-                "speaks on its own, e.g. 23 and 6. screen_off_min: minutes of inactivity "
-                "before the screen turns off (0-240, 0 = never). Use when the user says it "
-                "talks too much or too little, or wants a different bedtime. Current values "
-                "are in get_status under rhythm.",
+                "a silent introspection cycle (0-1440) — introspection never speaks aloud, it "
+                "only records thoughts internally. idle_every_min: minutes between "
+                "introspection cycles (0-1440, 0 = introspection off). quiet_start / "
+                "quiet_end: quiet hours 0-23 when it never speaks on its own, e.g. 23 and 6. "
+                "screen_off_min: minutes of inactivity before the screen turns off (0-240, "
+                "0 = never). Use when the user says it talks too much or too little, or wants "
+                "a different bedtime. Current values are in get_status under rhythm.",
                 PropertyList({Property("express_cd_min", kPropertyTypeInteger, -1, -1, 240),
                               Property("idle_silence_min", kPropertyTypeInteger, -1, -1, 1440),
                               Property("idle_every_min", kPropertyTypeInteger, -1, -1, 1440),
@@ -275,7 +277,7 @@ void laap_register_consciousness_tools() {
                     bool ok = laap::cfg.save();
                     char buf[160];
                     snprintf(buf, sizeof(buf),
-                             "%s 表达冷却%um 独白%u-%um 静音%d-%d点 息屏%um",
+                             "%s 表达冷却%um 内省%u-%um 静音%d-%d点 息屏%um",
                              ok ? "已调整：" : "已调整（NVS 写失败，重启还原）：",
                              (unsigned)laap::cfg.expressCdMin,
                              (unsigned)laap::cfg.idleSilenceMin,
