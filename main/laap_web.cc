@@ -316,7 +316,7 @@ static esp_err_t h_cfg_post(httpd_req_t* req) {
 static esp_err_t h_rules_post(httpd_req_t* req) {
   std::string body;
   int remaining = req->content_len;
-  if (remaining > 1200) remaining = 1200;   // 规则表上限 6×90B，留足余量
+  if (remaining > 1500) remaining = 1500;   // 规则表上限 6×160B，留足余量
   char buf[256];
   while (remaining > 0) {
     int r = httpd_req_recv(req, buf, remaining > (int)sizeof(buf) ? (int)sizeof(buf) : remaining);

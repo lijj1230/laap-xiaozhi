@@ -7,7 +7,10 @@
 static const char* TAG = "laap_rules";
 static const char* RULES_PATH = "/mem/rules.txt";
 static const int RULES_MAX = 6;
-static const size_t RULE_BYTES = 90;   // ≈30 个汉字（UTF-8 3B/字）
+// 2026-12-19：90→160B。旧 90B（≈30 汉字）会把"收到心声或魂会指令时必须先查状态
+// 领取任务再行动"这类复合规则截尾——语义丢了模型就照做一半。160B≈53 汉字够一句
+// 完整复合规则；总预算 6×160=960B，快照/提示词注入可控。
+static const size_t RULE_BYTES = 160;
 
 namespace laap {
 
