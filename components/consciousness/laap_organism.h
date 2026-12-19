@@ -38,6 +38,10 @@ class Organism {
   void seedClassic();
   bool replicated() const;
   uint8_t rnd();
+  // 世代/基因组跨重启持久化（/mem/organism.txt：gen|births|extinct|hex）——
+  // 每 25 代（≈12 分钟）落盘一次，数字生命的"沙盒谱系"跨上电延续
+  bool loadState();
+  void saveState();
 };
 
 extern Organism organism;

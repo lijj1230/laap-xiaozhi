@@ -1,4 +1,5 @@
 #include "laap_organism.h"
+#include "laap_fs.h"
 #include <esp_log.h>
 #include <cstdio>
 #include <cstring>
@@ -33,9 +34,55 @@ void Organism::seedClassic() {
 void Organism::begin(uint32_t seed) {
   seed_ = seed ? seed : 0x9E3779B9u;
   seedClassic();
-  // 初始基因组：全 NOP 也能被复制器照抄（复制成功=出生），变异注入多样性
-  for (int i = 0; i < GENOME; i++) best_[i] = (uint8_t)(rnd() & 7);
+  if (!loadState()) {   // 无存档（首次上电/文件损坏）：随机初始基因组从零开始
+    for (int i = 0; i < GENOME; i++) best_[i] = (uint8_t)(rnd() & 7);
+    gen_ = births_ = extinct_ = 0;
+  }
   reset(false);
+}
+
+// ---- 世代/基因组持久化（gen|births|extinct|hex 基因组）----
+bool Organism::loadState() {
+  std::string c;
+  if (!fs_read("/mem/organism.txt", c)) return false;
+  int b1 = c.find('|');
+  if (b1 <= 0) return false;
+  int b2 = c.find('|', b1 + 1);
+  if (b2 <= 0) return false;
+  int b3 = c.find('|', b2 + 1);
+  if (b3 <= 0) return false;
+  uint32_t g = (uint32_t)strtoul(c.substr(0, b1).c_str(), nullptr, 10);
+  if (g == 0) return false;   // 没攒下历史：按新沙盒处理
+  std::string hexs = c.substr(b3 + 1);
+  if (hexs.size() < (size_t)(GENOME * 2)) return false;
+  auto nib = [](char ch) -> int {
+    return (ch >= '0' && ch <= '9') ? ch - '0' : (ch | 0x20) - 'a' + 10;
+  };
+  for (int i = 0; i < GENOME; i++) {
+    int hi = nib(hexs[i * 2]), lo = nib(hexs[i * 2 + 1]);
+    if (hi < 0 || hi > 15 || lo < 0 || lo > 15) return false;
+    best_[i] = (uint8_t)((hi << 4) | lo);
+  }
+  gen_ = g;
+  births_ = (uint32_t)strtoul(c.substr(b1 + 1, b2 - b1 - 1).c_str(), nullptr, 10);
+  extinct_ = (uint32_t)strtoul(c.substr(b2 + 1, b3 - b2 - 1).c_str(), nullptr, 10);
+  ESP_LOGI(TAG, "沙盒谱系恢复：第%u代（出生%u 灭绝%u）",
+           (unsigned)gen_, (unsigned)births_, (unsigned)extinct_);
+  return true;
+}
+
+void Organism::saveState() {
+  static const char* HEX = "0123456789abcdef";
+  char g[GENOME * 2 + 1];
+  for (int i = 0; i < GENOME; i++) {
+    g[i * 2] = HEX[best_[i] >> 4];
+    g[i * 2 + 1] = HEX[best_[i] & 15];
+  }
+  g[GENOME * 2] = 0;
+  char buf[72];
+  snprintf(buf, sizeof(buf), "%lu|%lu|%lu|%s",
+           (unsigned long)gen_, (unsigned long)births_, (unsigned long)extinct_, g);
+  fs_write("/mem/organism.txt", buf);
 }
 
 // mutate=true：从最近成功基因组再随机变异 1~2 个字节（灭绝后的再探索）
@@ -107,9 +154,12 @@ void Organism::tick(uint32_t budget) {
       memcpy(best_, tape_ + DEST, GENOME);
       gen_++;
       births_++;
-      if (gen_ % 100 == 0)
-        ESP_LOGI(TAG, "自复制沙盒：第%u代（出生%u 灭绝%u）",
-                 (unsigned)gen_, (unsigned)births_, (unsigned)extinct_);
+      if (gen_ % 25 == 0) {   // ≈12 分钟一存：谱系+基因组跨重启延续（磨损可忽略）
+        saveState();
+        if (gen_ % 100 == 0)
+          ESP_LOGI(TAG, "自复制沙盒：第%u代（出生%u 灭绝%u）",
+                   (unsigned)gen_, (unsigned)births_, (unsigned)extinct_);
+      }
       reset(true);
     } else {
       extinct_++;          // halted 但没抄完=绝后
