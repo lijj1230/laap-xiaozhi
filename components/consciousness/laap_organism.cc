@@ -17,32 +17,31 @@ uint8_t Organism::rnd() {
   return (uint8_t)(seed_ >> 8);
 }
 
-// 经典复制子：15 条 CPY/INCR/INCW 循环把 tape[0..14] 抄到 tape[16..30]，
-// 第 16 格 HALT 结束。抄完即"一个和自己一样的个体"存在于后半区。
+// 布局：[0..9]=基因组（可进化，被执行） [10..39]=固定复制器（拷贝基因组到 44） [44..53]=子代区。
+// "复制成功"的判据是子代区与基因组一致——变异只发生在基因组，复制器是稳定的生理结构。
 void Organism::seedClassic() {
   memset(tape_, 0, sizeof(tape_));
-  int p = 0;
-  for (int k = 0; k < GENOME; k++) {   // 每条 cpy/incr/incw 抄 1 字节
-    tape_[p++] = O_CPY;
-    tape_[p++] = O_INCR;
-    tape_[p++] = O_INCW;
+  for (int k = 0; k < GENOME; k++) {   // 复制器：每字节 3 条 cpy/rp++/wp++
+    tape_[COPY_AT + 3 * k] = O_CPY;
+    tape_[COPY_AT + 3 * k + 1] = O_INCR;
+    tape_[COPY_AT + 3 * k + 2] = O_INCW;
   }
-  // p==3*GENOME：程序区结束，HALT
-  tape_[p] = O_HALT;
+  tape_[COPY_AT + 3 * GENOME] = O_HALT;
 }
 
 void Organism::begin(uint32_t seed) {
   seed_ = seed ? seed : 0x9E3779B9u;
   seedClassic();
-  memcpy(best_, tape_, GENOME);
+  // 初始基因组：全 NOP 也能被复制器照抄（复制成功=出生），变异注入多样性
+  for (int i = 0; i < GENOME; i++) best_[i] = (uint8_t)(rnd() & 7);
   reset(false);
 }
 
 // mutate=true：从最近成功基因组再随机变异 1~2 个字节（灭绝后的再探索）
 void Organism::reset(bool mutate) {
   memset(tape_, 0, sizeof(tape_));
-  memcpy(tape_, best_, GENOME);
-  tape_[3 * GENOME] = O_HALT;
+  seedClassic();                 // 重建固定复制器（每次 reset 都要，防被坏程序覆盖）
+  for (int i = 0; i < GENOME; i++) tape_[i] = best_[i];
   if (mutate) {
     int n = 1 + (rnd() & 1);
     for (int i = 0; i < n; i++) tape_[rnd() % GENOME] = (uint8_t)(rnd() & 7);
@@ -109,8 +108,7 @@ void Organism::tick(uint32_t budget) {
       reset(true);
     }
     return;
-  }
-  if (steps_ > 400) {      // 死循环/坏程序：预算内无法复制=灭绝
+  }  if (steps_ > 400) {      // 死循环/坏程序：预算内无法复制=灭绝
     extinct_++;
     reset(true);
   }

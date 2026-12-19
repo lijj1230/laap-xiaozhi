@@ -24,8 +24,9 @@ class Organism {
     O_JMP = 4, O_HALT = 5, O_MUT = 6,
   };
   static const int TAPE = 64;
-  static const int GENOME = 10;          // 基因组 10 字节（程序 30 条 + HALT）
-  static const int DEST = 3 * GENOME + 1;   // 31：子代拷贝区（在程序之后，无重叠）
+  static const int GENOME = 10;    // 基因组=可进化程序（0..9 格，从 pc=0 开始被执行）
+  static const int COPY_AT = GENOME;   // 固定复制器（10 组 cpy/incr/incw，生理结构不进化）
+  static const int DEST = 44;      // 子代写入区（复制器+HALT 之后，无重叠）
   uint8_t tape_[TAPE];
   uint8_t best_[GENOME];        // 最近一次成功复制的基因组（灭绝后从这里再变异）
   uint8_t pc_ = 0, rp_ = 0, wp_ = 0;
