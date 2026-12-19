@@ -17,8 +17,9 @@ uint8_t Organism::rnd() {
   return (uint8_t)(seed_ >> 8);
 }
 
-// 布局：[0..9]=基因组（可进化，被执行） [10..39]=固定复制器（拷贝基因组到 44） [44..53]=子代区。
-// "复制成功"的判据是子代区与基因组一致——变异只发生在基因组，复制器是稳定的生理结构。
+// 布局：[0..9]=基因组（数据，被复制，可变异） [10..39]=复制器（唯一被执行的代码，
+// 生理结构不进化） [44..53]=子代区。pc 从复制器起点出发，避免随机基因组代码
+// 挪动 rp/wp 指针导致复制必然失败（实测：随机基因组作代码跑，出生恒为 0）。
 void Organism::seedClassic() {
   memset(tape_, 0, sizeof(tape_));
   for (int k = 0; k < GENOME; k++) {   // 复制器：每字节 3 条 cpy/rp++/wp++
@@ -46,11 +47,18 @@ void Organism::reset(bool mutate) {
     int n = 1 + (rnd() & 1);
     for (int i = 0; i < n; i++) tape_[rnd() % GENOME] = (uint8_t)(rnd() & 7);
   }
-  pc_ = 0;
+  pc_ = COPY_AT;   // 只有复制器被执行；基因组是数据（被照抄），不是代码
   rp_ = 0;
   wp_ = DEST;
   halted_ = false;
   steps_ = 0;
+  // 发育噪声 1/32：某条被复制的字节变异——灭绝因此偶有发生，
+  // 否则复制器完美运转会让"灭绝"计数永远为 0（开放式玩具失去淘汰）
+  if (mutate && (rnd() & 31) == 0) {
+    uint8_t slot = rnd() % GENOME;
+    tape_[rp_ + slot] = tape_[slot] ^ (uint8_t)(1 + (rnd() & 3));   // 写入端经 rp 缓冲
+    wp_ = DEST + slot;
+  }
 }
 
 // 整段基因组复制检测：子代区 DEST..DEST+GENOME-1 与 0..GENOME-1 逐字节相同
