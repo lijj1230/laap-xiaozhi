@@ -178,9 +178,11 @@ void Cognition::onDiscovery(float gain01) {
 }
 
 // ================= 目标状态机（2026-11-13 P0：从愿望清单升级为可推进/可结算） =================
-// goals.txt 行式（同 ts|text 兼容旧格式，新格式字段 \x1F 分隔防撞正文）：
-//   born|text                                  ← 旧格式（迁移：active，无进展）
-//   born|status|lastWorked|next|p1|p2|p3|text  ← 新格式
+// goals.txt 行式（第一段 born 用 |，其余字段一律 \x1F 分隔防撞正文）：
+//   born|text                                          ← 旧格式（迁移：active，无进展）
+//   born|status\x1FlastWorked\x1F2\x1FworkN\x1FprogN\x1Fnext\x1Fp0\x1Fp1\x1Fp2\x1Ftext  ← v2
+//   born|status|lastWorked|2|workN|progN|next\x1F...   ← 坏格式（2026-12-19 头部误用 |，
+//                                                        迁移分支救回正文后由 saveGoals 重写为新格式）
 static const char* INTENTS_PATH = "/mem/intents.txt";
 
 void Cognition::loadGoals() {
@@ -226,6 +228,29 @@ void Cognition::loadGoals() {
         gr.next = sec[5];
         gr.prog[0] = sec[6]; gr.prog[1] = sec[7]; gr.prog[2] = sec[8];
         gr.text = sec[9];
+      } else if (sc == 5 && sec[0].find('|') != std::string::npos) {
+        // 坏格式迁移（2026-12-19）：saveGoals 曾把头用 | 拼（其余 \x1F），
+        // rest 按 \x1F 只能切出 [头坨,"","","",text]。拆头坨救回正文——
+        // 否则盘上已写坏的目标在升级固件后的首次重启仍然全丢
+        std::string parts[6];
+        int pc2 = 0;
+        size_t pp = 0;
+        while (pc2 < 6) {
+          size_t nx2 = sec[0].find('|', pp);
+          parts[pc2] = (nx2 == std::string::npos) ? sec[0].substr(pp)
+                                                  : sec[0].substr(pp, nx2 - pp);
+          pc2++;
+          if (nx2 == std::string::npos) break;
+          pp = nx2 + 1;
+        }
+        gr.status = (uint8_t)atoi(parts[0].c_str());
+        gr.lastWorked = (uint32_t)strtoul(parts[1].c_str(), nullptr, 10);
+        if (pc2 > 4 && parts[2] == "2") {
+          gr.workN = (uint16_t)strtoul(parts[3].c_str(), nullptr, 10);
+          gr.progN = (uint16_t)strtoul(parts[4].c_str(), nullptr, 10);
+        }
+        if (pc2 > 5) gr.next = parts[5];   // 头坨尾段可能是 next 正文
+        gr.text = sec[4];
       } else {
         gr.status = (uint8_t)atoi(sec[0].c_str());
         gr.lastWorked = (uint32_t)strtoul(sec[1].c_str(), nullptr, 10);
@@ -256,8 +281,13 @@ void Cognition::saveGoals() {
     strip(gr.next);
     for (int p = 0; p < 3; p++) strip(gr.prog[p]);
     strip(gr.text);
-    snprintf(head, sizeof(head), "%lu|%u|%lu|2|%u|%u|", (unsigned long)gr.born, gr.status,
+    // 头部字段一律 \x1F 分隔（2026-12-19 断代修复：曾用 "|" 拼 head，而
+    // loadGoals 只按 \x1F 切 rest——整段头落在 sec[0]、正文落到 sec[4]，
+    // 按 v1 读 sec[6] 得空文本 → 所有 v2 目标重启即丢）
+    snprintf(head, sizeof(head), "%u\x1F" "%lu\x1F" "2\x1F" "%u\x1F" "%u\x1F", gr.status,
              (unsigned long)gr.lastWorked, (unsigned)gr.workN, (unsigned)gr.progN);
+    content += std::to_string((unsigned long)gr.born);
+    content += '|';
     content += head;
     content += gr.next;
     for (int p = 0; p < 3; p++) { content += '\x1F'; content += gr.prog[p]; }
