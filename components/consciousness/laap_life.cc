@@ -1146,6 +1146,14 @@ static void life_task(void*) {
     mind.trust += (0.60f - mind.trust) * 0.01f * dtMin;
     // ---- 对话记账消化 ----
     drain_notes();
+    // 目标老化告别痕（begin 的 dropStaleIntents 在锁内拼好，这里锁外落情景记忆）
+    {
+      std::string aging = mind.takeGoalAgingLog();
+      if (!aging.empty()) {
+        memory.logEvent("event", aging);
+        ESP_LOGI(TAG, "目标老化留痕 %uB", (unsigned)aging.size());
+      }
+    }
     // ---- 预期结算（R3 预测-误差回环；武装来自主人告别语→需 60s 后的新互动才算"回来了"）----
     uint8_t ec = mind.expectation();
     if (ec != Cognition::EXP_NONE) {

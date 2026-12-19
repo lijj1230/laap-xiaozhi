@@ -116,6 +116,9 @@ public:
   // P0-1 会话结算：一次目标工作会话结束后记账（workedN++，有写回则 progN++）。
   // focusGoal 用 progN/(workN+1) 的学习进度斜率选题，而不是永远"最老优先"。
   void goalAttempt(int i, bool progressed);
+  // 目标老化（受阻/放手）留痕缓冲：dropStaleIntents 锁内拼，takeGoalAgingLog
+  // 由心跳锁外取走写情景记忆（告别痕迹，不是静默消失）
+  std::string takeGoalAgingLog();
   // P1-4 自定目标提案（autotelic-lite）：云端提案先入候选区，主人确认后才进目标板
   // 返回 0=已受理 1=与现有目标重复 2=已在提案区 3=提案区满
   int proposeGoal(const std::string& text, uint32_t ts);
@@ -190,6 +193,7 @@ private:
   uint32_t cloudMoodMs_ = 0;
   Goal goals_[4];
   int goalN_ = 0;
+  std::string goalAgingLog_;   // 老化留痕缓冲（intentsMux_ 保护）
   mutable std::recursive_mutex intentsMux_;   // addIntent→dropIntent 等内部再入
   void loadGoals();                        // 装载 + 旧 /mem/intents.txt 一次性迁移
   void saveGoals();                        // 调用方持锁

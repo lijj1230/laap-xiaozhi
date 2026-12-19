@@ -291,6 +291,7 @@ static std::string goal_norm(const std::string& raw) {
   std::string t = utf8_cut(sanitize_utf8(raw), 60);
   for (size_t p; (p = t.find('|')) != std::string::npos; ) t[p] = ' ';
   for (size_t p; (p = t.find('\x1F')) != std::string::npos; ) t[p] = ' ';
+  for (size_t p; (p = t.find('"')) != std::string::npos; ) t[p] = '\'';
   for (size_t p; (p = t.find('\n')) != std::string::npos; ) t[p] = ' ';
   for (size_t p; (p = t.find('\r')) != std::string::npos; ) t[p] = ' ';
   return t;
@@ -345,11 +346,26 @@ void Cognition::dropStaleIntents(uint32_t nowTs) {
       if (nowTs > gr.born + 3UL * 86400UL) dropIntent(i);   // 完结留 3 天供查看
       continue;
     }
-    // 活跃 14 天没推进 → 受阻；受阻 21 天 → 出表（情景记忆里仍有痕迹）
+    // 活跃 14 天没推进 → 受阻；受阻 21 天 → 出表（情景记忆留告别痕，不是静默消失）
     uint32_t ref = gr.lastWorked ? gr.lastWorked : gr.born;
-    if (gr.status == GST_ACTIVE && nowTs > ref + 14UL * 86400UL) gr.status = GST_BLOCKED;
-    else if (gr.status == GST_BLOCKED && nowTs > ref + 21UL * 86400UL) dropIntent(i);
+    if (gr.status == GST_ACTIVE && nowTs > ref + 14UL * 86400UL) {
+      gr.status = GST_BLOCKED;
+      goalAgingLog_ += "【目标受阻】「" + gr.text + "」14 天没推进，先放一放。\n";
+    } else if (gr.status == GST_BLOCKED && nowTs > ref + 21UL * 86400UL) {
+      int days = (int)((nowTs - ref) / 86400UL);
+      goalAgingLog_ += "【目标放手】「" + gr.text + "」" + std::to_string(days) +
+                       " 天没有进展，我把它放下了（想起来的话随时可以重新开始）。\n";
+      dropIntent(i);
+    }
   }
+}
+
+// 心跳 drain 后取走本轮老化留痕（begin/dropStaleIntents 在锁内拼，调用方锁外写记忆）
+std::string Cognition::takeGoalAgingLog() {
+  std::lock_guard<std::recursive_mutex> g(intentsMux_);
+  std::string out;
+  out.swap(goalAgingLog_);
+  return out;
 }
 
 void Cognition::clearDoneGoals() {
