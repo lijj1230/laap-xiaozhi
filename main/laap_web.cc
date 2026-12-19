@@ -368,6 +368,39 @@ static esp_err_t h_rules_post(httpd_req_t* req) {
   return send_json(req, out);
 }
 
+// POST /api/skills：PC 直教口令技能（语音训练截断时的兜底通道）。
+// body 每行一条「触发词|指令」（触发词 2~10 字、指令 ≤30 字，超限设备侧截断）；
+// teach 自带互斥锁（含 httpd 并发场景），同触发词=覆盖，满 12 条淘汰最冷。
+// 返回当前完整技能表。
+static esp_err_t h_skills_post(httpd_req_t* req) {
+  std::string body;
+  int remaining = req->content_len;
+  if (remaining > 1500) remaining = 1500;
+  char buf[256];
+  while (remaining > 0) {
+    int r = httpd_req_recv(req, buf, remaining > (int)sizeof(buf) ? (int)sizeof(buf) : remaining);
+    if (r <= 0) break;
+    body.append(buf, r);
+    remaining -= r;
+  }
+  if (body.empty()) return send_json(req, "{\"error\":\"empty body\"}");
+  int n = 0;
+  size_t pos = 0;
+  while (pos <= body.size()) {
+    size_t nl = body.find('\n', pos);
+    std::string ln = (nl == std::string::npos) ? body.substr(pos) : body.substr(pos, nl - pos);
+    if (nl == std::string::npos) pos = body.size() + 1;
+    else pos = nl + 1;
+    size_t bar = ln.find('|');
+    if (bar == std::string::npos || bar == 0) continue;
+    if (laap::skills.teach(ln.substr(0, bar), ln.substr(bar + 1))) n++;
+  }
+  std::string out = "{\"ok\":true,\"taught\":" + std::to_string(n) +
+                    ",\"text\":\"" + laap::json_escape(laap::skills.text()) + "\"}";
+  ESP_LOGI(TAG, "面板直教技能：%d 条", n);
+  return send_json(req, out);
+}
+
 // ---------------- 启动（等 WiFi 拿到 IP 后开服） ----------------
 static void web_task(void*) {
   for (;;) {
@@ -394,6 +427,7 @@ static void web_task(void*) {
       {.uri = "/api/config", .method = HTTP_GET, .handler = h_cfg_get},
       {.uri = "/api/config", .method = HTTP_POST, .handler = h_cfg_post},
       {.uri = "/api/rules", .method = HTTP_POST, .handler = h_rules_post},
+      {.uri = "/api/skills", .method = HTTP_POST, .handler = h_skills_post},
   };
   for (auto& r : routes) httpd_register_uri_handler(s_server, &r);
   ESP_LOGI(TAG, "LAAP 面板就绪：http://%s:8080",
