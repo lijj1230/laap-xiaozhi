@@ -6,6 +6,8 @@
 #include <esp_crt_bundle.h>
 #include <esp_timer.h>
 #include <esp_heap_caps.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include <cstring>
 #include <cstdlib>
 #include <cctype>
@@ -259,6 +261,13 @@ std::string LaapSearch::search(const std::string& query, int maxHit, int maxLen)
   }
   int bodyLen = 0;
   bool ok = http_get_buf(url, SEARCH_BUDGET_MS, body, BODY_MAX, bodyLen);
+  // 0x7002 连接失败（必应服务端间歇拒连，2026-12-19 实测 90% 成功率）：
+  // 隔 2s 快速重试一次——两次独立连接的联合成功率 ~99%
+  if (!ok) {
+    ESP_LOGW(TAG, "首连失败，2s 后重试一次");
+    vTaskDelay(pdMS_TO_TICKS(2000));
+    ok = http_get_buf(url, SEARCH_BUDGET_MS, body, BODY_MAX, bodyLen);
+  }
   std::string out;
   if (ok && memmem(body, bodyLen, "b_algo", 6) != nullptr) {
     out = extract_bing_items(body, bodyLen, query, maxHit, maxLen);
