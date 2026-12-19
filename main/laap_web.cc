@@ -310,6 +310,64 @@ static esp_err_t h_cfg_post(httpd_req_t* req) {
   return send_json(req, cfg_json());
 }
 
+// POST /api/rules：PC 直写行为规则（语音训练超长被截断时的兜底通道）。
+// body=规则文本（可多行，一行一条）；走 rules.apply 合并语义——相似行就地更新、
+// 新行追加、满 6 条替换最相近一条，绝不删未涉及项。返回当前完整规则表。
+static esp_err_t h_rules_post(httpd_req_t* req) {
+  std::string body;
+  int remaining = req->content_len;
+  if (remaining > 1200) remaining = 1200;   // 规则表上限 6×90B，留足余量
+  char buf[256];
+  while (remaining > 0) {
+    int r = httpd_req_recv(req, buf, remaining > (int)sizeof(buf) ? (int)sizeof(buf) : remaining);
+    if (r <= 0) break;
+    body.append(buf, r);
+    remaining -= r;
+  }
+  if (body.empty()) {
+    // 无 body + ?clear=1：整表清空（规则被语音截断写坏时的急救通道）
+    char q[16];
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK &&
+        httpd_query_key_value(q, "clear", q, sizeof(q)) == ESP_OK) {
+      laap::rules.clear();
+      ESP_LOGW(TAG, "面板清空规则表");
+      return send_json(req, "{\"ok\":true,\"text\":\"\"}");
+    }
+    return send_json(req, "{\"error\":\"empty body\"}");
+  }
+  // x-www-form-urlencoded 或裸文本都收：裸文本直接用；表单则取 rules= 值
+  std::string rulesText = body;
+  size_t rp = body.find("rules=");
+  if (rp != std::string::npos) {
+    rulesText = body.substr(rp + 6);
+    // 简单 URL 解码（%XX 与 +）
+    std::string dec;
+    auto hex = [](char c) -> int {
+      return (c >= '0' && c <= '9') ? c - '0' : (tolower((unsigned char)c) - 'a' + 10);
+    };
+    for (size_t i = 0; i < rulesText.size(); i++) {
+      if (rulesText[i] == '%' && i + 2 < rulesText.size() &&
+          isxdigit((unsigned char)rulesText[i + 1]) && isxdigit((unsigned char)rulesText[i + 2])) {
+        dec += (char)(hex(rulesText[i + 1]) * 16 + hex(rulesText[i + 2]));
+        i += 2;
+      } else if (rulesText[i] == '+')
+        dec += ' ';
+      else
+        dec += rulesText[i];
+    }
+    rulesText = dec;
+  }
+  bool ok = laap::rules.apply(rulesText);
+  // 返回完整规则表（JSON 里 text 字段），供 PC 端核对
+  std::string cur = laap::rules.text();
+  std::string out = ok ? "{\"ok\":true,\"text\":\"" : "{\"ok\":false,\"text\":\"";
+  out += laap::json_escape(cur);
+  out += "\"}";
+  ESP_LOGI(TAG, "面板直写规则（%s，%uB）", ok ? "已更新" : "无变化",
+           (unsigned)rulesText.size());
+  return send_json(req, out);
+}
+
 // ---------------- 启动（等 WiFi 拿到 IP 后开服） ----------------
 static void web_task(void*) {
   for (;;) {
@@ -335,6 +393,7 @@ static void web_task(void*) {
       {.uri = "/api/prompt", .method = HTTP_GET, .handler = h_prompt},
       {.uri = "/api/config", .method = HTTP_GET, .handler = h_cfg_get},
       {.uri = "/api/config", .method = HTTP_POST, .handler = h_cfg_post},
+      {.uri = "/api/rules", .method = HTTP_POST, .handler = h_rules_post},
   };
   for (auto& r : routes) httpd_register_uri_handler(s_server, &r);
   ESP_LOGI(TAG, "LAAP 面板就绪：http://%s:8080",
