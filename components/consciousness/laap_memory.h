@@ -16,6 +16,8 @@ class MemorySystem {
 public:
   bool begin();                                          // 挂载+残尾修复+计数+净化+重建工作环
   void logEvent(const char* role, const std::string& text);   // 工作环+情景记忆
+  // P1-2 目标工作事件：importance 固定较高并带目标标签（检索时按 goal 加权）
+  void logGoalEvent(const char* role, const std::string& text, const std::string& goal);
   std::string recentContext(int maxChars);
   std::string recentContextExcluding(int maxChars, const std::string& exclude);
   // 近→远工作记忆里的 user/aris 对话轮（roles 并行输出：0=主人 1=它自己），远→近返回
@@ -56,7 +58,9 @@ private:
   // 跨任务串行：心跳写（记账/整理）与协议任务、httpd 任务读（召回/面板）并发。
   // 递归锁：recallSmart→relationsFor、logEvent→appendEpisodic→rewrite 等内部再入
   mutable std::recursive_mutex mux_;
-  void appendEpisodic(const char* role, const std::string& rawText);
+  // imp=重要性 1..5（P1-2）；goal=目标标签（仅目标工作事件，≤24B）
+  void appendEpisodic(const char* role, const std::string& rawText,
+                      uint8_t imp = 2, const std::string& goal = "");
   void rewriteEpisodicByScore();
 };
 

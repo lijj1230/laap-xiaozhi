@@ -70,7 +70,10 @@ void Cognition::begin() {
   gen_++;
   saveEvolution(true);
   loadGoals();
+  loadProposals();
   dropStaleIntents((uint32_t)time(nullptr));
+  dropStaleProposals((uint32_t)time(nullptr));
+  expPrior_ = 0.5f;
   // 0 = "本次开机还没听主人说过话"。不能填开机时刻：owner_recent 的
   // "重启后前 30 分钟按主人在场保守处理"依赖这个哨兵；填了它，重启后
   // 满 5 分钟就会开始独白/提醒（2026-10-11 实测"刚重启就自说自话"）
@@ -114,6 +117,17 @@ void Cognition::tick(float dtMin) {
   pleasure_ += (0.5f - pleasure_) * 0.02f * dtMin;
   if (letdown > 0) { letdown -= 0.006f * dtMin; if (letdown < 0) letdown = 0; }
 
+  // P0-3 效价：需求缺口 + 愉悦 + 信任 + 表达抑制合成，慢速回中（约 15 分钟）。
+  // 这是"境况好坏"的连续标量，不是情绪分类；福利五维在心跳侧引用它。
+  {
+    float unmet = (n_.energy + n_.social + n_.security) / 3.0f;
+    float target = 0.55f + 0.55f * (pleasure_ - 0.5f) - 0.40f * unmet +
+                   0.20f * (trust - 0.6f) - 0.25f * (1.0f - negGain_);
+    target = clampf(target, 0.0f, 1.0f);
+    valence_ += (target - valence_) * 0.06f * dtMin;
+    valence_ = clampf(valence_, 0.0f, 1.0f);
+  }
+
   auto cl = [](float& v) { if (v < 0.05f) v = 0.05f; if (v > 1) v = 1; };
   cl(n_.energy); cl(n_.curiosity); cl(n_.social); cl(n_.security); cl(n_.expression);
 
@@ -129,6 +143,7 @@ void Cognition::onUserInteraction() {
   n_.curiosity *= 0.7f;
   n_.security *= 0.6f;
   pleasure_ = pleasure_ * 0.6f + 0.4f * 0.9f;
+  valence_ = clampf(valence_ * 0.7f + 0.3f * 0.72f, 0.0f, 1.0f);
   lastUserMs = laap_millis();
 }
 
@@ -136,8 +151,12 @@ void Cognition::onExpressed(bool success) {
   n_.expression *= 0.35f;
   n_.curiosity *= 0.85f;
   n_.energy += 0.03f;
-  if (success) pleasure_ = pleasure_ * 0.7f + 0.3f * 0.85f;
-  else onError();
+  if (success) {
+    pleasure_ = pleasure_ * 0.7f + 0.3f * 0.85f;
+    valence_ = clampf(valence_ * 0.8f + 0.2f * 0.75f, 0.0f, 1.0f);
+  } else {
+    onError();
+  }
 }
 
 void Cognition::onMonologue() {
@@ -146,6 +165,7 @@ void Cognition::onMonologue() {
   n_.social *= 0.88f;
   n_.energy += 0.015f;
   pleasure_ = pleasure_ * 0.85f + 0.15f * 0.6f;
+  valence_ = clampf(valence_ * 0.9f + 0.1f * 0.6f, 0.0f, 1.0f);
 }
 
 void Cognition::onDiscovery(float gain01) {
@@ -154,6 +174,7 @@ void Cognition::onDiscovery(float gain01) {
   n_.curiosity -= 0.02f + 0.06f * gain01;
   if (n_.curiosity < 0.05f) n_.curiosity = 0.05f;
   pleasure_ = pleasure_ * 0.9f + 0.1f * (0.6f + 0.3f * gain01);
+  valence_ = clampf(valence_ + 0.04f + 0.04f * gain01, 0.0f, 1.0f);
 }
 
 // ================= 目标状态机（2026-11-13 P0：从愿望清单升级为可推进/可结算） =================
@@ -185,22 +206,33 @@ void Cognition::loadGoals() {
     if (rest.find('\x1F') == std::string::npos) {
       gr.text = rest;
     } else {
-      // 新格式
-      std::string sec[7];
+      // 新格式分两代：v1 七段；v2 十段（多 "2|workN|progN"）。按段数+版本位判别，
+      // v1 的 next 恰好是数字串也不会误判（v2 必须有 10 段且第 3 段=="2"）
+      std::string sec[10];
       int sc = 0;
       size_t sp = 0;
-      while (sc < 7) {
+      while (sc < 10) {
         size_t nx = rest.find('\x1F', sp);
         sec[sc] = (nx == std::string::npos) ? rest.substr(sp) : rest.substr(sp, nx - sp);
         sc++;
         if (nx == std::string::npos) break;
         sp = nx + 1;
       }
-      gr.status = (uint8_t)atoi(sec[0].c_str());
-      gr.lastWorked = (uint32_t)strtoul(sec[1].c_str(), nullptr, 10);
-      gr.next = sec[2];
-      gr.prog[0] = sec[3]; gr.prog[1] = sec[4]; gr.prog[2] = sec[5];
-      gr.text = sec[6];
+      if (sc >= 10 && sec[2] == "2") {
+        gr.status = (uint8_t)atoi(sec[0].c_str());
+        gr.lastWorked = (uint32_t)strtoul(sec[1].c_str(), nullptr, 10);
+        gr.workN = (uint16_t)strtoul(sec[3].c_str(), nullptr, 10);
+        gr.progN = (uint16_t)strtoul(sec[4].c_str(), nullptr, 10);
+        gr.next = sec[5];
+        gr.prog[0] = sec[6]; gr.prog[1] = sec[7]; gr.prog[2] = sec[8];
+        gr.text = sec[9];
+      } else {
+        gr.status = (uint8_t)atoi(sec[0].c_str());
+        gr.lastWorked = (uint32_t)strtoul(sec[1].c_str(), nullptr, 10);
+        gr.next = sec[2];
+        gr.prog[0] = sec[3]; gr.prog[1] = sec[4]; gr.prog[2] = sec[5];
+        gr.text = sec[6];
+      }
     }
     if (gr.text.empty() || gr.born == 0) continue;
     if (gr.status > GST_DONE) gr.status = GST_ACTIVE;
@@ -224,8 +256,8 @@ void Cognition::saveGoals() {
     strip(gr.next);
     for (int p = 0; p < 3; p++) strip(gr.prog[p]);
     strip(gr.text);
-    snprintf(head, sizeof(head), "%lu|%u|%lu|", (unsigned long)gr.born, gr.status,
-             (unsigned long)gr.lastWorked);
+    snprintf(head, sizeof(head), "%lu|%u|%lu|2|%u|%u|", (unsigned long)gr.born, gr.status,
+             (unsigned long)gr.lastWorked, (unsigned)gr.workN, (unsigned)gr.progN);
     content += head;
     content += gr.next;
     for (int p = 0; p < 3; p++) { content += '\x1F'; content += gr.prog[p]; }
@@ -249,7 +281,9 @@ void Cognition::resetEvolution() {
 void Cognition::clearAllIntents() {
   std::lock_guard<std::recursive_mutex> g(intentsMux_);
   goalN_ = 0;
+  propN_ = 0;
   fs_remove(INTENTS_PATH);
+  fs_remove("/mem/proposals.txt");
 }
 
 // 归一化：截断+消毒+分隔符替换（与落盘格式互斥），正文匹配共用
@@ -346,6 +380,8 @@ std::string Cognition::goalContext() const {
     if (!gr.next.empty()) out += "｜下一步：" + gr.next;
     if (!gr.prog[2].empty()) out += "｜最近进展：" + gr.prog[2];
     else if (!gr.prog[0].empty()) out += "｜最近进展：" + gr.prog[0];
+    if (gr.workN)   // P0-1 学习进度：有进展的会话/已结算会话（选题依据，可观测）
+      out += "｜成事率 " + std::to_string(gr.progN) + "/" + std::to_string(gr.workN);
   }
   return out;
 }
@@ -401,14 +437,144 @@ bool Cognition::goalUpdate(const std::string& textOrPrefix, uint8_t action,
   return changed;
 }
 
+void Cognition::goalAttempt(int i, bool progressed) {
+  std::lock_guard<std::recursive_mutex> g(intentsMux_);
+  if (i < 0 || i >= goalN_) return;
+  Goal& gr = goals_[i];
+  if (gr.workN < 999) gr.workN++;
+  if (progressed && gr.progN < 999) gr.progN++;
+  saveGoals();
+}
+
+// P1-4 提案区（/mem/proposals.txt：ts|text 行式，≤3 条）
+static const char* PROPOSALS_PATH = "/mem/proposals.txt";
+
+void Cognition::loadProposals() {
+  propN_ = 0;
+  std::string content;
+  if (!fs_read(PROPOSALS_PATH, content)) return;
+  size_t pos = 0;
+  while (pos < content.size() && propN_ < 3) {
+    size_t eol = content.find('\n', pos);
+    if (eol == std::string::npos) eol = content.size();
+    std::string ln = content.substr(pos, eol - pos);
+    pos = eol + 1;
+    while (!ln.empty() && (ln.front() == ' ' || ln.front() == '\r')) ln.erase(ln.begin());
+    while (!ln.empty() && (ln.back() == ' ' || ln.back() == '\r')) ln.pop_back();
+    if (ln.empty()) continue;
+    size_t bar = ln.find('|');
+    if (bar == std::string::npos || bar == 0) continue;
+    Proposal p;
+    p.ts = (uint32_t)strtoul(ln.substr(0, bar).c_str(), nullptr, 10);
+    p.text = goal_norm(ln.substr(bar + 1));
+    if (p.text.empty()) continue;
+    props_[propN_++] = p;
+  }
+}
+
+void Cognition::saveProposals() {
+  std::string out;
+  for (int i = 0; i < propN_; i++) {
+    out += std::to_string(props_[i].ts);
+    out += '|';
+    out += props_[i].text;
+    out += '\n';
+  }
+  fs_write(PROPOSALS_PATH, out);
+}
+
+int Cognition::proposeGoal(const std::string& text, uint32_t ts) {
+  std::lock_guard<std::recursive_mutex> g(intentsMux_);
+  std::string t = goal_norm(text);
+  if (t.length() < 6) return 1;   // 与"无效/重复"同码：提案必须是一句能执行的话
+  for (int i = 0; i < goalN_; i++) {
+    const std::string& g = goals_[i].text;
+    if (g == t || (g.size() >= 6 && t.find(g) != std::string::npos) ||
+        (t.size() >= 6 && g.find(t) != std::string::npos))
+      return 1;
+  }
+  for (int i = 0; i < propN_; i++)
+    if (props_[i].text == t) return 2;
+  if (propN_ >= 3) return 3;
+  Proposal p;
+  p.text = t;
+  p.ts = (ts > 1700000000UL) ? ts : 0;   // 时钟未同步=0（不按时间过期）
+  props_[propN_++] = p;
+  saveProposals();
+  return 0;
+}
+
+int Cognition::proposalCount() const {
+  std::lock_guard<std::recursive_mutex> g(intentsMux_);
+  return propN_;
+}
+
+std::string Cognition::proposalAt(int i) const {
+  std::lock_guard<std::recursive_mutex> g(intentsMux_);
+  if (i < 0 || i >= propN_) return "";
+  return props_[i].text;
+}
+
+std::string Cognition::proposalsLine() const {
+  std::lock_guard<std::recursive_mutex> g(intentsMux_);
+  std::string out;
+  for (int i = 0; i < propN_; i++) {
+    if (!out.empty()) out += "；";
+    out += "「" + props_[i].text + "」";
+  }
+  return out;
+}
+
+bool Cognition::acceptLatestProposal(std::string* out, uint32_t ts) {
+  std::lock_guard<std::recursive_mutex> g(intentsMux_);
+  if (propN_ <= 0) return false;
+  std::string t = props_[propN_ - 1].text;
+  propN_--;                     // 先出提案区：成功/重复都不再反复确认
+  saveProposals();
+  if (!addIntent(t, ts)) return false;   // 已在目标板（同文任意状态）
+  if (out) *out = t;
+  return true;
+}
+
+int Cognition::dropStaleProposals(uint32_t nowTs) {
+  std::lock_guard<std::recursive_mutex> g(intentsMux_);
+  if (nowTs <= 1700000000) return 0;
+  int dropped = 0;
+  for (int i = propN_ - 1; i >= 0; i--) {
+    if (props_[i].ts != 0 && nowTs > props_[i].ts + 7UL * 86400UL) {
+      for (int k = i; k < propN_ - 1; k++) props_[k] = props_[k + 1];
+      propN_--;
+      dropped++;
+    }
+  }
+  if (dropped) saveProposals();
+  return dropped;
+}
+
 int Cognition::focusGoal() const {
   std::lock_guard<std::recursive_mutex> g(intentsMux_);
   int pick = -1;
-  uint32_t ref = 0;
+  float best = -1;
+  time_t now = time(nullptr);
   for (int i = 0; i < goalN_; i++) {
     if (goals_[i].status != GST_ACTIVE) continue;
-    uint32_t r = goals_[i].lastWorked ? goals_[i].lastWorked : goals_[i].born;
-    if (pick < 0 || r < ref) { pick = i; ref = r; }   // 最久未推进者优先
+    // MAGELLAN-lite：学习进度斜率（有进展会话占比）× 停滞度。
+    // 没工作过=0.5 中性，此时"越久没推进越优先"与旧行为一致；有数据的
+    // 目标按"能推进"排序，避免永远磨同一条零进展的愿望。
+    float lp = goals_[i].workN ? (float)goals_[i].progN / goals_[i].workN : 0.5f;
+    uint32_t ref = goals_[i].lastWorked ? goals_[i].lastWorked : goals_[i].born;
+    float stale = 0.5f;
+    if (now > 1700000000 && (uint32_t)now > ref) {
+      stale = (float)((uint32_t)now - ref) / (7.0f * 86400.0f);
+      if (stale > 1.0f) stale = 1.0f;
+    }
+    float score = lp * 0.55f + stale * 0.45f;
+    // 刚推进过（1 小时内）降权：魂会轮换，不逮着一条连续磨
+    if (goals_[i].lastWorked && now > 1700000000 &&
+        (uint32_t)now > goals_[i].lastWorked &&
+        (uint32_t)now - goals_[i].lastWorked < 3600UL)
+      score *= 0.6f;
+    if (score > best) { best = score; pick = i; }
   }
   return pick;
 }
@@ -469,6 +635,7 @@ int Cognition::intentCount() const {
 void Cognition::onError() {
   n_.security = n_.security * 0.85f + 0.15f;
   pleasure_ *= 0.85f;
+  valence_ = clampf(valence_ * 0.88f, 0.0f, 1.0f);
 }
 
 void Cognition::onButtonPress() { n_.curiosity *= 0.8f; }
@@ -539,6 +706,44 @@ void Cognition::onLetdown(float expectation01) {
   letdown = clampf(expectation01 * importance, 0, 1);
   pleasure_ *= (1.0f - 0.4f * letdown);
   n_.security += 0.10f * letdown;
+  valence_ = clampf(valence_ * (1.0f - 0.35f * letdown), 0.0f, 1.0f);
+}
+
+void Cognition::valenceNudge(float d) {
+  valence_ = clampf(valence_ + d, 0.0f, 1.0f);
+}
+
+// 现象层代理：此刻有多少条感知通道是活的（运动/网络/体温/视觉）
+float Cognition::senseRichness() const {
+  int n = 0;
+  if (motionLevel > 0.02f) n++;
+  if (rssiDb != 0 && rssiDb > -95) n++;
+  if (bodyTempC > 1.0f) n++;
+  if (!lastSeen.empty() && lastSeenMs != 0 &&
+      laap_millis() - lastSeenMs < 3600000UL)
+    n++;
+  return n / 4.0f;
+}
+
+// 元认知代理：预期样本量 + 广播次数 + 世代（有东西可反思=元认知活跃）
+float Cognition::metacogScore() const {
+  uint32_t ex = 0;
+  for (int i = 1; i <= EXP_WORLD_QUIET; i++) ex += expN_[i];
+  float a = ex >= 20 ? 1.0f : ex / 20.0f;
+  float b = bcCount_ >= 20 ? 1.0f : bcCount_ / 20.0f;
+  return clampf(a * 0.45f + b * 0.35f + (gen_ > 0 ? 0.2f : 0.0f), 0.0f, 1.0f);
+}
+
+// 能动性代理：所有目标的"有进展会话/已结算会话"合计
+float Cognition::goalAgencyScore() const {
+  std::lock_guard<std::recursive_mutex> g(intentsMux_);
+  uint32_t w = 0, p = 0;
+  for (int i = 0; i < goalN_; i++) {
+    w += goals_[i].workN;
+    p += goals_[i].progN;
+  }
+  if (w == 0) return 0.5f;   // 还没工作过：中性
+  return clampf((float)p / (float)w, 0.0f, 1.0f);
 }
 
 // ================= 情绪 / 欲望 =================
@@ -659,6 +864,77 @@ std::string Cognition::metaLine(bool calm) const {
   return parts;
 }
 
+// ================= P0-4 C1 工作空间竞争（GWT-lite）=================
+// 与原 broadcastSalience 的分工：显著事件先 submit，每拍 compete 一次；
+// 只有赢家进入 bcText_（云端快照可读），焦点切换数就是可观测的"点火率"。
+void Cognition::submitWorkspace(const char* kind, const std::string& text, float salience) {
+  if (kind == nullptr || salience < 0) return;
+  std::lock_guard<std::recursive_mutex> g(intentsMux_);
+  uint32_t now = laap_millis();
+  for (int i = 0; i < wsN_; i++)   // 同事件 60s 去重：防每拍重投挤满工作空间
+    if (ws_[i].kind == kind && ws_[i].text == text && now - ws_[i].born < 60000UL)
+      return;
+  WsCand c;
+  c.kind = kind;
+  c.text = utf8_cut(sanitize_utf8(text), 90);
+  if (c.text.empty()) return;
+  c.sal = salience > 1.0f ? 1.0f : salience;
+  c.born = now;
+  if (wsN_ < WS_MAX) { ws_[wsN_++] = c; return; }
+  int low = 0;
+  for (int i = 1; i < wsN_; i++) if (ws_[i].sal < ws_[low].sal) low = i;
+  if (c.sal > ws_[low].sal) ws_[low] = c;
+}
+
+void Cognition::competeWorkspace() {
+  std::lock_guard<std::recursive_mutex> g(intentsMux_);
+  if (wsN_ <= 0) return;
+  int best = 0;
+  for (int i = 1; i < wsN_; i++) if (ws_[i].sal > ws_[best].sal) best = i;
+  WsCand w = ws_[best];
+  ws_[best] = ws_[--wsN_];
+  float th = 0.62f - 0.12f * dominance();
+  bcTh_ = th;
+  if (w.sal < th) {
+    // 只有预期落空候选保留旧的 C1→C3 抑制语义（学沉默）；其它候选静默丢弃，
+    // 否则"主人在说话"这类常驻候选会把表达增益长期压低
+    if (w.kind == "exp-miss") onNegativeFeedback("bc-denied");
+    ESP_LOGI("laap_bc", "ws %s %.2f<%.2f 未赢得", w.kind.c_str(), w.sal, th);
+    return;
+  }
+  bcCount_++;
+  bcText_ = "[此刻占据注意的事] " + w.text +
+            "\n（它刚赢得你的注意，可以自然影响此刻的语气与念头，不必刻意提起）";
+  lastBcMs_ = laap_millis();
+  if (w.kind != wsWinnerKind_ || w.text != wsWinnerText_) {
+    wsSwitchMs_[wsSwitchHead_] = lastBcMs_;
+    wsSwitchHead_ = (uint8_t)((wsSwitchHead_ + 1) % WS_RING);
+    wsSwitchTotal_++;
+    wsWinnerKind_ = w.kind;
+    wsWinnerText_ = w.text;
+  }
+  ESP_LOGI("laap_bc", "ws %s %.2f>=%.2f 赢得广播", w.kind.c_str(), w.sal, th);
+}
+
+float Cognition::wsIgnitionRate() const {
+  std::lock_guard<std::recursive_mutex> g(intentsMux_);
+  uint32_t now = laap_millis();
+  int n = 0;
+  for (int i = 0; i < WS_RING; i++)
+    if (wsSwitchMs_[i] != 0 && now - wsSwitchMs_[i] < 3600000UL) n++;
+  return (float)n;
+}
+
+std::string Cognition::ignitionLine() const {
+  char b[64];
+  snprintf(b, sizeof(b), "注意焦点切换 %.0f 次/时", wsIgnitionRate());
+  return std::string(b);
+}
+
+void Cognition::setExpectPrior(float p01) {
+  expPrior_ = clampf(p01, 0.0f, 1.0f);
+}
+
 float Cognition::expectPrecision(uint8_t cat) const {
   if (cat == EXP_NONE || cat > EXP_WORLD_QUIET) return 1.0f;
   float w = expN_[cat] < 4 ? expN_[cat] / 4.0f : 1.0f;
@@ -692,7 +968,9 @@ void Cognition::expectOutcome(bool fulfilled) {
     expEma_[expCat_] = clampf(expEma_[expCat_], 0.05f, 1.0f);
     if (expN_[expCat_] < 65535) expN_[expCat_]++;
   }
-  float missGain = 0.1f + 0.9f * prec;
+  // P2-1：惊讶代价按先验缩放（主人作息直方图）。高先验时段落空更意外，
+  // 低先验时段更宽容——潜世界模型直接参与预测误差计算。
+  float missGain = (0.1f + 0.9f * prec) * (0.7f + 0.6f * expPrior_);
   if (expCat_ == EXP_OWNER_COME) {
     n_.social += (fulfilled ? -0.08f : 0.05f * missGain);
     n_.social = clampf(n_.social, 0.05f, 1.0f);
@@ -702,9 +980,15 @@ void Cognition::expectOutcome(bool fulfilled) {
   } else if (expCat_ == EXP_WORLD_ACTIVE || expCat_ == EXP_WORLD_QUIET) {
     if (!fulfilled) n_.curiosity = (n_.curiosity + 0.05f * missGain > 1.0f) ? 1.0f : n_.curiosity + 0.05f * missGain;
   }
-  if (!fulfilled && expCat_ != EXP_NONE)
-    broadcastSalience("exp-miss", std::string("预期落空了：") + kExpectCn[expCat_], 0.45f + 0.4f * prec);
+  if (!fulfilled && expCat_ != EXP_NONE) {
+    valence_ = clampf(valence_ - 0.03f * missGain, 0.0f, 1.0f);
+    submitWorkspace("exp-miss", std::string("预期落空了：") + kExpectCn[expCat_],
+                    0.45f + 0.4f * prec);
+  } else if (fulfilled && expCat_ != EXP_NONE) {
+    valence_ = clampf(valence_ + 0.02f, 0.0f, 1.0f);
+  }
   expCat_ = EXP_NONE;
+  expPrior_ = 0.5f;   // 先验只属于本次预期，结算后回中
 }
 
 void Cognition::noteSurprise(float s01) {

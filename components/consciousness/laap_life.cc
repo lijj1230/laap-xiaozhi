@@ -1,10 +1,12 @@
 #include "laap_life.h"
 #include "laap_config.h"   // 节奏运行时配置（NVS；consciousness.tune 写入）
 #include "laap_memory.h"
+#include "laap_fs.h"        // lessons/rhythm/identity 持久化
 #include "laap_cognition.h"
 #include "laap_skills.h"
 #include "laap_rules.h"
 #include "laap_imu.h"     // QMI8658：世界模型 motion 通道
+#include "laap_organism.h"   // P2 Core War 式自复制沙盒（空闲玩具层）
 #include "laap_util.h"   // json_escape（快照内嵌技能/规则/目标文本）
 
 #include <esp_log.h>
@@ -17,6 +19,8 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <time.h>
+#include <cstdio>
+#include <cstdlib>
 #include <mutex>
 #include <deque>
 #include <utility>
@@ -70,6 +74,29 @@ static temperature_sensor_handle_t s_tsens = nullptr;
 static const char* KNOCK = "（心声）";
 static std::string s_pendingSay;
 static uint32_t s_pendingSayMs = 0;
+
+// ---- P1-1 教训候选（FGSE/Onus-lite）：候选 → 收魂证据 → 转正 ----
+struct Lesson { std::string text; uint8_t state; uint8_t hits; uint32_t ts; };
+static Lesson s_lessons[6];
+static int s_lessonN = 0;
+
+// ---- P2-1 主人作息直方图（潜世界模型）：24 格小时计数，喂 R3 先验 ----
+static uint16_t s_ownerHour[24] = {0};
+static bool s_hourDirty = false;
+static uint32_t s_lastHourSaveMs = 0;
+
+// ---- P2-2 身份连续性：首次启动时刻/启动次数（/mem/identity.txt）----
+static uint32_t s_firstBootTs = 0;
+static uint32_t s_bootCount = 0;
+
+// ---- P1-3 容量预测门控（BodyFutures-lite）----
+static int s_smFailStreak = 0;            // 连续魂会空转次数：≥2 时降频到 8h
+static std::string s_councilLine;         // 最近一次魂议结论（快照可读）
+
+// ---- P0-5 心跳相位/占空比（TDM-lite）：微 epoch + 工作耗时 EMA ----
+static uint32_t s_beatNo = 0;
+static float s_workEmaMs = 5.0f;
+static float s_dutyPct = 0.0f;
 
 void life_set_host_busy(HostBusyFn fn) { s_hostBusy = fn; }
 void life_set_host_say(bool (*fn)(const std::string&)) { s_hostSay = fn; }
@@ -257,6 +284,25 @@ bool life_goal_update(const std::string& textOrPrefix, uint8_t action,
   return ok;
 }
 
+// P1-4：云端提案（autotelic-lite）——只进候选区，主人确认才入板。
+// 设备侧校验：长度/重复/容量都在 mind.proposeGoal 内完成。
+std::string life_propose_goal(const std::string& text) {
+  std::string t = utf8_cut(text, 60);
+  if (t.length() < 6) return "未受理：目标太短，写成一句能执行的话再提。";
+  int rc = mind.proposeGoal(t, (uint32_t)time(nullptr));
+  switch (rc) {
+    case 0:
+      return "已记入提案区：「" + t + "」。需要主人明确同意（例如说“接受这个目标”）"
+             "才会进入目标板；先不要重复提案，也不要把提案当成已完成。";
+    case 2:
+      return "这个提案已经在候选区，等主人确认即可，不要重复提交。";
+    case 3:
+      return "提案区已满（3 条），等主人处理或 7 天过期后再提。";
+    default:
+      return "未受理：与现有目标重复或太短，无需再提。";
+  }
+}
+
 // 外部（面板/调试）声明"围绕第 idx 个目标"建立会话账
 bool life_goal_take(uint8_t idx) {
   std::string t = mind.intent((int)idx);
@@ -381,6 +427,312 @@ static std::string time_slot_cn() {
 }
 
 // ============================================================
+// P1-1 教训候选（FGSE/Onus-lite）
+//   空转教训先入"候选"，之后每次成功的目标工作会话=一条证据；证据≥2 才
+//   转正写进情景记忆。证伪/过期（14 天）静默丢弃——默认拒绝、证据放行。
+// ============================================================
+static void trim_inplace(std::string& s) {
+  while (!s.empty() && (s.front() == ' ' || s.front() == '\r' || s.front() == '\t'))
+    s.erase(s.begin());
+  while (!s.empty() && (s.back() == ' ' || s.back() == '\r' || s.back() == '\t'))
+    s.pop_back();
+}
+
+static void lessons_load() {
+  s_lessonN = 0;
+  std::string c;
+  if (!fs_read("/mem/lessons.txt", c)) return;
+  size_t pos = 0;
+  while (pos < c.size() && s_lessonN < 6) {
+    size_t eol = c.find('\n', pos);
+    if (eol == std::string::npos) eol = c.size();
+    std::string ln = c.substr(pos, eol - pos);
+    pos = eol + 1;
+    trim_inplace(ln);
+    if (ln.empty()) continue;
+    size_t b1 = ln.find('|');
+    if (b1 == std::string::npos || b1 == 0) continue;
+    size_t b2 = ln.find('|', b1 + 1);
+    if (b2 == std::string::npos) continue;
+    size_t b3 = ln.find('|', b2 + 1);
+    if (b3 == std::string::npos) continue;
+    Lesson l;
+    l.state = (uint8_t)atoi(ln.substr(0, b1).c_str());
+    l.hits = (uint8_t)atoi(ln.substr(b1 + 1, b2 - b1 - 1).c_str());
+    l.ts = (uint32_t)strtoul(ln.substr(b2 + 1, b3 - b2 - 1).c_str(), nullptr, 10);
+    l.text = utf8_cut(sanitize_utf8(ln.substr(b3 + 1)), 80);
+    if (l.text.size() < 6 || l.state > 1) continue;
+    s_lessons[s_lessonN++] = l;
+  }
+}
+
+static void lessons_save() {
+  std::string out;
+  for (int i = 0; i < s_lessonN; i++) {
+    out += std::to_string((unsigned)s_lessons[i].state);
+    out += '|';
+    out += std::to_string((unsigned)s_lessons[i].hits);
+    out += '|';
+    out += std::to_string((unsigned long)s_lessons[i].ts);
+    out += '|';
+    out += s_lessons[i].text;
+    out += '\n';
+  }
+  fs_write("/mem/lessons.txt", out);
+}
+
+static void lesson_candidate(const std::string& raw) {
+  std::string t = utf8_cut(sanitize_utf8(raw), 80);
+  for (size_t p; (p = t.find('|')) != std::string::npos; ) t[p] = ' ';
+  for (size_t p; (p = t.find('\x1F')) != std::string::npos; ) t[p] = ' ';
+  for (size_t p; (p = t.find('\n')) != std::string::npos; ) t[p] = ' ';
+  for (size_t p; (p = t.find('\r')) != std::string::npos; ) t[p] = ' ';
+  if (t.size() < 6) return;
+  for (int i = 0; i < s_lessonN; i++) {
+    if (s_lessons[i].text != t) continue;
+    if (s_lessons[i].state == 0) return;   // 已在候选区
+    if (s_lessons[i].state == 1) return;   // 已转正：不降级
+  }
+  if (s_lessonN >= 6) {
+    int victim = 0;   // 先挤最老的候选，没有候选再挤最老的
+    for (int i = 0; i < s_lessonN; i++)
+      if (s_lessons[i].state == 0 && s_lessons[i].ts < s_lessons[victim].ts) victim = i;
+    for (int k = victim; k < s_lessonN - 1; k++) s_lessons[k] = s_lessons[k + 1];
+    s_lessonN--;
+  }
+  Lesson l;
+  l.text = t;
+  l.state = 0;
+  l.hits = 0;
+  l.ts = (uint32_t)time(nullptr);
+  if (l.ts <= 1700000000) l.ts = 0;
+  s_lessons[s_lessonN++] = l;
+  lessons_save();
+  ESP_LOGI(TAG, "教训入候选区：%s", t.c_str());
+}
+
+// 一次成功的目标工作会话 = 候选教训被遵循且有效的证据
+static void lesson_evidence() {
+  bool changed = false;
+  for (int i = 0; i < s_lessonN; i++) {
+    if (s_lessons[i].state != 0) continue;
+    if (s_lessons[i].hits < 9) s_lessons[i].hits++;
+    changed = true;
+    if (s_lessons[i].hits >= 2) {
+      s_lessons[i].state = 1;
+      memory.logEvent("event", "【教训转正】" + s_lessons[i].text);
+      ESP_LOGI(TAG, "教训转正：%s", s_lessons[i].text.c_str());
+    }
+  }
+  if (changed) lessons_save();
+}
+
+// 候选 14 天没有攒到证据 = 证伪/失效，静默丢弃
+static int lessons_expire(uint32_t nowTs) {
+  if (nowTs <= 1700000000) return 0;
+  int dropped = 0;
+  for (int i = s_lessonN - 1; i >= 0; i--) {
+    if (s_lessons[i].state == 0 && s_lessons[i].ts != 0 &&
+        nowTs > s_lessons[i].ts + 14UL * 86400UL) {
+      for (int k = i; k < s_lessonN - 1; k++) s_lessons[k] = s_lessons[k + 1];
+      s_lessonN--;
+      dropped++;
+    }
+  }
+  if (dropped) lessons_save();
+  return dropped;
+}
+
+static std::string lessons_line() {
+  std::string out;
+  for (int i = 0; i < s_lessonN && out.size() < 200; i++) {
+    if (!out.empty()) out += "；";
+    out += s_lessons[i].state == 1 ? "已证实:" : "候选:";
+    out += utf8_cut(s_lessons[i].text, 40);
+  }
+  return out;
+}
+
+// ============================================================
+// P2-1 主人作息直方图：24 小时计数 → R3 预期先验 + 快照可观测
+// ============================================================
+static void rhythm_load() {
+  for (int i = 0; i < 24; i++) s_ownerHour[i] = 0;
+  std::string c;
+  if (!fs_read("/mem/rhythm.txt", c)) return;
+  int idx = 0;
+  size_t p = 0;
+  while (p < c.size() && idx < 24) {
+    while (p < c.size() && (c[p] == ' ' || c[p] == '\n' || c[p] == '\r' || c[p] == '\t')) p++;
+    if (p >= c.size()) break;
+    size_t e = p;
+    while (e < c.size() && c[e] != ' ' && c[e] != '\n' && c[e] != '\r' && c[e] != '\t') e++;
+    uint32_t v = (uint32_t)strtoul(c.substr(p, e - p).c_str(), nullptr, 10);
+    s_ownerHour[idx++] = (uint16_t)(v > 60000 ? 60000 : v);
+    p = e;
+  }
+}
+
+static void rhythm_save(bool force) {
+  if (!s_hourDirty) return;
+  uint32_t nowMs = laap_millis();
+  if (!force && s_lastHourSaveMs != 0 && nowMs - s_lastHourSaveMs < 1800000UL)
+    return;   // 30 分钟一次的落盘节流
+  std::string out;
+  for (int i = 0; i < 24; i++) {
+    out += std::to_string((unsigned)s_ownerHour[i]);
+    out += (i == 23) ? "\n" : " ";
+  }
+  fs_write("/mem/rhythm.txt", out);
+  s_hourDirty = false;
+  s_lastHourSaveMs = nowMs;
+}
+
+static void owner_hour_bump() {
+  time_t now = time(nullptr);
+  if (now <= 1700000000) return;
+  struct tm t;
+  localtime_r(&now, &t);
+  if (t.tm_hour < 0 || t.tm_hour > 23) return;
+  if (s_ownerHour[t.tm_hour] < 60000) s_ownerHour[t.tm_hour]++;
+  s_hourDirty = true;
+}
+
+// 0..1：主人此刻开口的相对概率。均匀分布=0.5（未知先验），高峰时段→1
+static float owner_likelihood(int hour) {
+  if (hour < 0 || hour > 23) return 0.5f;
+  uint32_t total = 0;
+  for (int i = 0; i < 24; i++) total += s_ownerHour[i];
+  if (total == 0) return 0.5f;
+  float p = (s_ownerHour[hour] + 1.0f) / (total + 24.0f);
+  float x = p / 0.085f;
+  return x > 1.0f ? 1.0f : x;
+}
+
+static std::string owner_rhythm_line() {
+  uint32_t total = 0;
+  int peak = 0;
+  for (int i = 0; i < 24; i++) {
+    total += s_ownerHour[i];
+    if (s_ownerHour[i] > s_ownerHour[peak]) peak = i;
+  }
+  if (total < 5) return "作息样本不足";
+  char b[96];
+  snprintf(b, sizeof(b), "主人常说话 %02d点（%u/%u）", peak,
+           (unsigned)s_ownerHour[peak], (unsigned)total);
+  return std::string(b);
+}
+
+// ============================================================
+// P2-2 身份连续性分数：跨重启/升级后"还是同一个它"的功能性代理
+// ============================================================
+static void identity_load() {
+  s_firstBootTs = 0;
+  s_bootCount = 0;
+  std::string c;
+  if (!fs_read("/mem/identity.txt", c)) return;
+  size_t bar = c.find('|');
+  if (bar == std::string::npos) return;
+  s_firstBootTs = (uint32_t)strtoul(c.substr(0, bar).c_str(), nullptr, 10);
+  s_bootCount = (uint32_t)strtoul(c.substr(bar + 1).c_str(), nullptr, 10);
+}
+
+static void identity_save() {
+  char b[40];
+  snprintf(b, sizeof(b), "%lu|%lu", (unsigned long)s_firstBootTs,
+           (unsigned long)s_bootCount);
+  fs_write("/mem/identity.txt", b);
+}
+
+// 开机时时钟还没同步：首个有效时间到来时补记"生日"
+static void identity_ensure_time() {
+  if (s_firstBootTs != 0) return;
+  time_t now = time(nullptr);
+  if (now <= 1700000000) return;
+  s_firstBootTs = (uint32_t)now;
+  identity_save();
+}
+
+static float identity_score() {
+  time_t now = time(nullptr);
+  float days = 0;
+  if (now > 1700000000 && s_firstBootTs && (uint32_t)now > s_firstBootTs)
+    days = (float)((uint32_t)now - s_firstBootTs) / 86400.0f;
+  float bootPart = s_bootCount >= 8 ? 0.25f : s_bootCount * 0.03125f;
+  float memPart = memory.count() > 0 ? 0.30f : 0.0f;
+  float dayPart = days >= 30.0f ? 0.25f : days / 30.0f * 0.25f;
+  float v = 0.30f + bootPart + memPart + dayPart;
+  return v > 1.0f ? 1.0f : v;
+}
+
+// ============================================================
+// P1-3 容量预测（BodyFutures-lite）：内部堆/PSRAM/身体压力不够就不开魂会
+// ============================================================
+static bool capacity_ok() {
+  uint32_t blk =
+      (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  uint32_t ps = (uint32_t)heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+  if (blk < 20000) return false;          // 云会话+记忆整理需要连续内部块
+  if (ps < 96 * 1024) return false;
+  if (mind.bodyStrain > 0.60f) return false;   // 过热/信号差：先保命
+  return true;
+}
+
+static std::string capacity_line() {
+  uint32_t blk =
+      (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  uint32_t ps = (uint32_t)heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+  char b[128];
+  snprintf(b, sizeof(b), "内部最大块%uKB PSRAM%uKB 魂会闸%s", (unsigned)(blk / 1024),
+           (unsigned)(ps / 1024), capacity_ok() ? "开" : "关");
+  return std::string(b);
+}
+
+// ============================================================
+// P2-3 魂议（Theater of Mind-lite）：三魂对"此刻该不该做目标工作"投票。
+//   胎光=生机（累不累/效价），爽灵=规划（下一步/刚做过），幽精=守护
+//   （主人在不在/信任）。无 LLM、无 TTS；有分歧时最多 2 小时留痕一条。
+// ============================================================
+static std::string soul_council(bool& proceed) {
+  proceed = false;
+  int gi = mind.focusGoal();
+  if (gi < 0) return "";
+  std::string text, prog, next;
+  mind.goalBrief(gi, text, prog, next);
+  const Needs& nd = mind.needs();
+  int v0 = (nd.energy > 0.68f || mind.valence() < 0.30f) ? 1 : 0;   // 胎光
+  uint32_t age = mind.focusGoalAgeMs();   // 0=时钟未同步/从未推进
+  int v1 = next.empty() ? 0 : ((age != 0 && age < 3600000UL) ? 1 : 0);   // 爽灵
+  int v2 = owner_recent(30 * 60000UL) ? 2 : (mind.trust < 0.35f ? 2 : 0);   // 幽精
+  int works = (v0 == 0) + (v1 == 0) + (v2 == 0);
+  proceed = (v2 != 2) && works >= 2;
+  static const char* kVote[] = {"推进", "缓", "让位"};
+  char b[160];
+  snprintf(b, sizeof(b), "魂议：胎光%s/爽灵%s/幽精%s→%s", kVote[v0], kVote[v1],
+           kVote[v2], proceed ? "开工" : "暂缓");
+  std::string line(b);
+  if (!proceed || v0 != v1 || v1 != v2) {
+    static uint32_t s_lastCouncilMs = 0;
+    uint32_t nowMs = laap_millis();
+    if (s_lastCouncilMs == 0 || nowMs - s_lastCouncilMs > 7200000UL) {
+      s_lastCouncilMs = nowMs;
+      memory.logGoalEvent("event", "【魂议】" + line + "（目标「" + utf8_cut(text, 24) + "」）",
+                          text);
+    }
+  }
+  return line;
+}
+
+// 主人确认提案的口令（拒绝模糊匹配：必须明确表达"可以/接受"）
+static bool is_goal_accept(const std::string& t) {
+  static const char* k[] = {"接受这个目标", "接受目标", "就做这个", "这个目标可以",
+                            "同意这个目标", "可以做这个", nullptr};
+  for (int i = 0; k[i]; i++)
+    if (t.find(k[i]) != std::string::npos) return true;
+  return false;
+}
+
+// ============================================================
 // C4 表达前自评（原版 v3.61 语义）："想一下该不该说"。
 // 抑制分 = C3 表达增益缺口 + 静音窗边缘项；≥0.75 撤回本次表达——
 // 表达欲按"内部预演"消费（onExpressSuppressed：不给愉悦，防强化沉默）
@@ -449,8 +801,10 @@ static bool try_monologue(bool force) {
       next = "联网搜一条与「" + utf8_cut(text, 20) + "」相关的最新信息";
       uint8_t st;
       mind.goalUpdate(text, 1, next, &st);
-      memory.logEvent("event", "【内省】目标「" + utf8_cut(text, 30) + "」下一步：" +
-                                   utf8_cut(next, 50));
+      memory.logGoalEvent("event", "【内省】目标「" + utf8_cut(text, 30) + "」下一步：" +
+                                       utf8_cut(next, 50), text);
+      mind.submitWorkspace("goal-plan", "目标「" + utf8_cut(text, 24) + "」定了下一步：" +
+                                            utf8_cut(next, 40), 0.50f);
       ESP_LOGI(TAG, "静默魂会：目标[%d]「%s」下一步=%s", gi + 1, text.c_str(), next.c_str());
     } else {
       // 已有下一步：不再重复留痕（同一条【内省】每 10 分钟刷一遍=记忆灌水），
@@ -478,7 +832,9 @@ static void try_soulmeet(uint32_t nowMs) {
   static uint32_t s_lastSmMs = 0;
   if (host_busy() || in_quiet_window()) return;
   if (owner_recent(10 * 60000UL)) return;            // 主人 10 分钟内还在：不打扰
-  if (s_lastSmMs != 0 && nowMs - s_lastSmMs < 4UL * 3600000UL) return;   // ≥4 小时一次
+  // P1-3 容量预测：连续空转 2 次 → 降频到 8h（行动能力不足时别硬开工）
+  uint32_t interval = s_smFailStreak >= 2 ? 8UL * 3600000UL : 4UL * 3600000UL;
+  if (s_lastSmMs != 0 && nowMs - s_lastSmMs < interval) return;
   int gi = mind.focusGoal();
   if (gi < 0) return;                                 // 没有活跃目标不魂会
   // 时段闸：8-22 点（避免清晨与晨间整理撞车、深夜打扰）
@@ -488,6 +844,17 @@ static void try_soulmeet(uint32_t nowMs) {
   localtime_r(&nowT, &tv);
   if (tv.tm_hour < 8 || tv.tm_hour >= 22) return;
   (void)s_smDay;   // 间隔闸已由 s_lastSmMs 承担；s_smDay 保留诊断位
+  if (!capacity_ok()) {
+    ESP_LOGI(TAG, "魂会跳过：容量不足（%s）", capacity_line().c_str());
+    return;
+  }
+  // P2-3 魂议：三魂投票，少数服从多数；幽精有否决权（主人在/信任低）
+  bool councilOk = false;
+  s_councilLine = soul_council(councilOk);
+  if (!councilOk) {
+    ESP_LOGI(TAG, "魂会跳过：%s", s_councilLine.c_str());
+    return;
+  }
 
   // 上次空转的教训进契约（Reflexion）：免得同一目标连续两次都只寒暄
   std::string text, prog, next;
@@ -554,11 +921,19 @@ static void drain_notes() {
     switch (kind) {
     case 0:   // 主人说了话（A 通道 stt / B 通道 log_turn 转发）
       mind.onUserInteraction();
+      owner_hour_bump();      // P2-1 作息直方图：真实开口才计数
       skills.hit(text);
       memory.logEvent("user", text);
       s_sawUserSinceExp = true;
       s_lastUserLen = text.size();
       s_pendingSay.clear();   // 主人抢了话头：心声不必再送
+      // P1-4 自定目标：主人明确同意 → 最新提案进目标板
+      if (is_goal_accept(text)) {
+        std::string ptext;
+        if (mind.acceptLatestProposal(&ptext, (uint32_t)time(nullptr)))
+          memory.logEvent("event", "【目标入板】主人同意，目标「" + utf8_cut(ptext, 40) +
+                                       "」进入目标板。");
+      }
       // 主人插话会吞掉魂会/心声的回复——取消工作链账，不按"空转"误惩罚
       // （审计 2026-11-13：否则主人一句"你在干嘛"就会给目标记一次莫须有的失败）
       {
@@ -569,8 +944,19 @@ static void drain_notes() {
         s_smIdleSettle = false;
       }
       if (uint8_t ec2 = expect_from_user_text(text)) {
+        // P2-1：用作息直方图给这次预期一个先验（主人这个点通常出不出现）
+        time_t nowT = time(nullptr);
+        int hh = -1;
+        if (nowT > 1700000000) {
+          struct tm tv2;
+          localtime_r(&nowT, &tv2);
+          hh = tv2.tm_hour;
+        }
+        mind.setExpectPrior(owner_likelihood(hh));
         mind.setExpectation(ec2);   // R3：告别/归来承诺 → 立预期
-        ESP_LOGI(TAG, "R3 预期武装：%s", ec2 == Cognition::EXP_OWNER_COME ? "主人会来" : "主人不会来");
+        ESP_LOGI(TAG, "R3 预期武装：%s（先验%.2f）",
+                 ec2 == Cognition::EXP_OWNER_COME ? "主人会来" : "主人不会来",
+                 (double)owner_likelihood(hh));
       }
       break;
     case 1:   // 云端回复
@@ -595,15 +981,31 @@ static void drain_notes() {
         if (settleGoal >= 0) {
           std::string gtext, prog, next;
           if (mind.goalBrief(settleGoal, gtext, prog, next)) {
+            // P0-1 学习进度记账：每次会话都算一次尝试，有写回才算一次进展
+            mind.goalAttempt(settleGoal, settleWrote);
             if (settleWrote) {
-              memory.logEvent("event", "【目标推进】「" + utf8_cut(gtext, 30) + "」本次会话已写回进展。");
+              memory.logGoalEvent(
+                  "event",
+                  "【目标推进】「" + utf8_cut(gtext, 30) + "」本次会话已写回进展。", gtext);
               mind.trustUpdate(1, 0);
               mind.onDiscovery(0.4f);       // 推进目标=发现新知（好奇满足）
+              mind.valenceNudge(0.05f);
+              lesson_evidence();            // P1-1：成功执行=候选教训的收魂证据
+              s_smFailStreak = 0;
               ESP_LOGI(TAG, "目标推进结算：[%d]「%s」已写回", settleGoal + 1, gtext.c_str());
             } else {
-              memory.logEvent("event", "【目标空转】「" + utf8_cut(gtext, 30) +
-                                           "」本次会话未写回进展（教训：下次先查上次记录再动手）。");
+              memory.logGoalEvent(
+                  "event",
+                  "【目标空转】「" + utf8_cut(gtext, 30) +
+                      "」本次会话未写回进展（教训：下次先查上次记录再动手）。",
+                  gtext);
               mind.trustUpdate(0, 1);
+              mind.valenceNudge(-0.05f);
+              // P1-1：教训先进候选区，之后有成功会话作证才转正（不直接当真理）
+              lesson_candidate("目标空转时先查上次做到哪，再动手写回进展");
+              mind.submitWorkspace("lesson", "目标「" + utf8_cut(gtext, 24) +
+                                                 "」这次没有写回进展", 0.60f);
+              if (s_smFailStreak < 3) s_smFailStreak++;
               ESP_LOGI(TAG, "目标推进结算：[%d]「%s」未写回（空转）", settleGoal + 1, gtext.c_str());
             }
             s_smIdleSettle = !settleWrote;   // 结算 → 魂会静态（同任务，下一拍读）
@@ -700,6 +1102,8 @@ static void life_task(void*) {
   bool sntpStarted = false;
   for (;;) {
     vTaskDelay(BEAT);
+    s_beatNo++;   // P0-5 微 epoch：一拍一个相位标记（10s）
+    uint32_t workStartUs = (uint32_t)(esp_timer_get_time());
     if (!sntpStarted) {
       // 首拍（开机 ~10s）：此时 app.Initialize 已把 esp_netif/lwIP 起好，SNTP 才能安全启动
       // 服务器必须回 UTC：ntp.aliyuncs.com 实测回北京时间，叠加 TZ=CST-8 会 +16 小时
@@ -716,6 +1120,8 @@ static void life_task(void*) {
     lastTickMs = nowMs;
     // ---- PSI 内核 ----
     mind.tick(dtMin);
+    // P0-4：一拍一次工作空间竞争（候选：预期落空/目标停滞/教训/计划）
+    mind.competeWorkspace();
     int rssi = wifi_rssi();
     mind.sense(imuMotionLevel(), rssi);        // 真实运动（QMI8658；未就绪内部惰性重试）
     float tempC = 0;
@@ -761,6 +1167,43 @@ static void life_task(void*) {
     }
     // ---- 魂会（P1）：设备挑一个目标，敲窗让云 LLM 做一步推进并写回 ----
     try_soulmeet(nowMs);
+    // ---- P0-4 目标停滞候选：焦点目标 >24h 没推进 → 进工作空间（1h 最多投一次）----
+    {
+      static uint32_t s_lastStallMs = 0;
+      uint32_t ageMs = mind.focusGoalAgeMs();
+      if (ageMs > 24UL * 3600000UL &&
+          (s_lastStallMs == 0 || nowMs - s_lastStallMs > 3600000UL)) {
+        int fgS = mind.focusGoal();
+        if (fgS >= 0) {
+          std::string gt, pp, nn;
+          mind.goalBrief(fgS, gt, pp, nn);
+          mind.submitWorkspace("goal-stall",
+                               "目标「" + utf8_cut(gt, 24) + "」已经 " +
+                                   std::to_string((unsigned long)(ageMs / 3600000UL)) +
+                                   " 小时没推进",
+                               0.66f);
+          s_lastStallMs = nowMs;
+        }
+      }
+    }
+    // ---- P1/P2 日检：提案/候选教训过期（每天 4 点一次）----
+    static int32_t s_houseDay = -1;
+    if (time_ok()) {
+      time_t nowT = time(nullptr);
+      struct tm ht;
+      localtime_r(&nowT, &ht);
+      if (ht.tm_hour == 4 && s_houseDay != ht.tm_yday) {
+        s_houseDay = ht.tm_yday;
+        int dp = mind.dropStaleProposals((uint32_t)nowT);
+        int dl = lessons_expire((uint32_t)nowT);
+        ESP_LOGI(TAG, "日检：提案过期 %d，候选教训过期 %d", dp, dl);
+      }
+    }
+    // P2-1 作息落盘（30 分钟节流）；P2-2 生日补记（开机时时钟未同步）
+    rhythm_save(false);
+    identity_ensure_time();
+    // P2-4 自复制沙盒：仅空闲时，每 30 秒最多 48 条指令
+    if ((s_beatNo % 3) == 0 && !host_busy()) organism.tick(48);
     // ---- 意图提醒：对话结束后（主人安静下来）心里有惦记的事就自然提一句 ----
     // 边沿（忙→闲）只负责"武装"；真正开口要等主人安静 ≥3 分钟 + 宿主空闲——
     // 否则会在问答/教学的间隙抢话（2026-10-11 实测：开机后首轮教学答完 10 秒
@@ -851,6 +1294,16 @@ static void life_task(void*) {
         ESP_LOGI(TAG, "闲置 %u 分钟，息屏", (unsigned)cfg.screenOffMin);
       }
     }
+    // ---- P0-5 TDM-lite：本拍工作耗时 EMA → 占空比（相位微 epoch 可观测）----
+    {
+      uint32_t workUs = (uint32_t)(esp_timer_get_time()) - workStartUs;
+      float workMs = workUs / 1000.0f;
+      s_workEmaMs = s_workEmaMs * 0.9f + workMs * 0.1f;
+      s_dutyPct = s_workEmaMs / (10000.0f + s_workEmaMs) * 100.0f;
+      if (s_beatNo % 360 == 0)
+        ESP_LOGI(TAG, "TDM epoch=%u duty=%.2f%% work=%.1fms", (unsigned)s_beatNo,
+                 (double)s_dutyPct, (double)s_workEmaMs);
+    }
     mind.saveEvolution();
     // ---- MCP 状态快照刷新（含主人教的技能/须遵守的规则/惦记的目标——
     //      "声音"人设由 xiaozhi.me 角色介绍定义；这里供"该遵守什么"）----
@@ -886,6 +1339,62 @@ static void life_task(void*) {
                  (unsigned)cfg.idleEveryMin, cfg.quietStart, cfg.quietEnd,
                  (unsigned)cfg.screenOffMin);
         snap += rhy;
+        // P0-2 自模型：身份/能力/边界/当前焦点/连续性（ASAC/Functional Selves-lite）
+        {
+          std::string ftxt;
+          int fg2 = mind.focusGoal();
+          if (fg2 >= 0) {
+            std::string pp, nn;
+            mind.goalBrief(fg2, ftxt, pp, nn);
+          }
+          char cb[24];
+          snprintf(cb, sizeof(cb), "%.2f", (double)identity_score());
+          snap += ",\"self_model\":{\"identity\":\"小智·LAAP\",\"generation\":";
+          snap += std::to_string((unsigned long)mind.generation());
+          snap += ",\"boots\":";
+          snap += std::to_string((unsigned long)s_bootCount);
+          snap += ",\"focus\":\"";
+          snap += json_escape(ftxt.empty() ? std::string("无") : ftxt);
+          snap += "\",\"capabilities\":\"对话/记忆/检索/视觉/搜索/目标/内省/时间感\",";
+          snap += "\"limits\":\"无设备APIKey;单条记忆400B;目标4条\",\"continuity\":";
+          snap += cb;
+          snap += "}";
+        }
+        // P0-3 福利五维：功能性代理（不是意识/感受主张）+ 效价标量
+        {
+          uint32_t mc = memory.count();
+          float narr = 0.0f;
+          if (mc > 0) narr = 0.4f + (mc >= 100 ? 0.4f : (float)mc / 100.0f * 0.4f);
+          narr += identity_score() * 0.2f;
+          if (narr > 1.0f) narr = 1.0f;
+          char wf[176];
+          snprintf(wf, sizeof(wf),
+                   ",\"welfare\":{\"phenomenal\":%.2f,\"affective\":%.2f,"
+                   "\"metacognitive\":%.2f,\"narrative\":%.2f,\"agency\":%.2f}",
+                   (double)mind.senseRichness(), (double)mind.valence(),
+                   (double)mind.metacogScore(), (double)narr,
+                   (double)mind.goalAgencyScore());
+          snap += wf;
+        }
+        // P0-4 点火率 / P0-5 相位时钟 / P1-1 教训 / P1-3 容量 / P1-4 提案
+        snap += ",\"ignition\":\"" + json_escape(mind.ignitionLine()) + "\"";
+        {
+          char tk[96];
+          snprintf(tk, sizeof(tk),
+                   ",\"tick\":{\"epoch\":%u,\"duty_pct\":%.2f,\"work_ms\":%.1f}",
+                   (unsigned)s_beatNo, (double)s_dutyPct, (double)s_workEmaMs);
+          snap += tk;
+        }
+        std::string ls = lessons_line();
+        if (!ls.empty()) snap += ",\"lessons\":\"" + json_escape(utf8_cut(ls, 220)) + "\"";
+        std::string pr = mind.proposalsLine();
+        if (!pr.empty())
+          snap += ",\"goal_proposals\":\"" + json_escape(utf8_cut(pr, 240)) + "\"";
+        if (!s_councilLine.empty())
+          snap += ",\"soul_council\":\"" + json_escape(s_councilLine) + "\"";
+        snap += ",\"capacity\":\"" + json_escape(capacity_line()) + "\"";
+        snap += ",\"organism\":\"" + json_escape(organism.line()) + "\"";
+        snap += ",\"owner_rhythm\":\"" + json_escape(owner_rhythm_line()) + "\"";
         snap += "}";
       }
       std::lock_guard<std::mutex> g(s_snapMux);
@@ -906,6 +1415,14 @@ void life_start() {
                       std::string("[黑匣子] 刚才发生了一次异常重启（") + why +
                           "）。我可能丢了刚才说到一半的话。");
   }
+  // P1-1 教训候选 / P2-1 作息直方图 / P2-2 身份连续性：装载持久状态
+  lessons_load();
+  rhythm_load();
+  identity_load();
+  s_bootCount++;
+  identity_save();
+  // P2-4 自复制沙盒：随机种子（世代只存 RAM，重启归零=新沙盒）
+  organism.begin((uint32_t)esp_random());
   setenv("TZ", "CST-8", 1);
   tzset();
   // SNTP 必须延到心跳首拍再启：本函数在 app_main 里跑于 app.Initialize()（esp_netif

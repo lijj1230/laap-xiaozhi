@@ -50,6 +50,8 @@ bool life_goal_update(const std::string& textOrPrefix, uint8_t action,
                       const std::string& note, uint8_t* statusOut);
 bool life_goal_take(uint8_t idx);
 void life_note_goal_update_seen();   // 内部：goal_update 调用后标记"本会话已写回"
+// P1-4 autotelic-lite：云端提案新目标（进提案区，主人确认后才入目标板）
+std::string life_propose_goal(const std::string& text);
 
 // ---- 晨间反思（原版夜间任务链的 MCP 化：云 LLM 出判断，设备执行变更）----
 // 梦/睡时整理语义：心跳在清晨触发，云 LLM 调 context 取素材 → apply 提交变更

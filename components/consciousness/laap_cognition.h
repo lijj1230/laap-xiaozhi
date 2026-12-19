@@ -33,10 +33,22 @@ public:
   void onMonologue();                 // 独白也算"说了话"（满足度低于对话）
   void onDiscovery(float gain01);     // 发现新知（active inference，gain=新颖度 0..1）
 
+  // ---- P0-3 效价标量 + 福利自检原料（ReCoN/Mikeda-lite）----
+  // valence：此刻"境况好坏"的连续标量（0=很差 0.5=中性 1=很好），由需求缺口/
+  // 愉悦/信任/负反馈合成；welfare 五维在心跳侧用这些原料做**功能性**自检。
+  float valence() const { return valence_; }
+  void valenceNudge(float d);         // 事件级微调（目标推进/空转/落空等）
+  float senseRichness() const;        // 感知通道丰富度 0..1（现象层代理）
+  float metacogScore() const;         // 元认知活跃度 0..1（预期样本/广播/世代）
+  float goalAgencyScore() const;      // 目标能动性 0..1（有进展会话占比）
+
   // ---- R3 预测-误差回环 ----
   enum : uint8_t { EXP_NONE = 0, EXP_OWNER_COME, EXP_OWNER_AWAY, EXP_WORLD_ACTIVE, EXP_WORLD_QUIET };
   void setExpectation(uint8_t cat);
   void expectOutcome(bool fulfilled);
+  // P2-1 潜在世界模型：主人此刻出现的先验（0..1，来自作息直方图）。
+  // 预期落空时的"惊讶代价"按先验缩放——高先验时段落空更意外，低先验时段更宽容。
+  void setExpectPrior(float p01);
   uint8_t expectation() const { return expCat_; }
   uint32_t expectAtMs() const { return expAtMs_; }
   void expectEmaLoad(const uint8_t* blob);
@@ -51,6 +63,14 @@ public:
   std::string broadcastLine() const;
   uint32_t bcCount() const { return bcCount_; }
   std::string metaLine(bool calm = false) const;
+
+  // ---- P0-4 C1 工作空间竞争（GWT-lite）----
+  // 候选（预期落空/目标停滞/教训/感知）先入 4 格工作空间，每拍竞争一次：
+  // 最高显著度过阈者赢得全局广播；记录焦点切换数作为"点火率"可观测指标。
+  void submitWorkspace(const char* kind, const std::string& text, float salience);
+  void competeWorkspace();            // 心跳每拍调用（单一写者）
+  std::string ignitionLine() const;   // 快照/诊断：焦点切换 N 次/时
+  float wsIgnitionRate() const;
 
   // ---- C3 dominance 负反馈 ----
   void onNegativeFeedback(const char* src);
@@ -79,6 +99,8 @@ public:
     uint32_t lastWorked = 0;    // 最近写回时刻（0=从未推进）
     std::string next;           // 下一步 ≤60B
     std::string prog[3];        // 进展环 ≤80B（prog[0] 最旧）
+    uint16_t workN = 0;         // P0-1 已结算的工作会话数（MAGELLAN-lite 分母）
+    uint16_t progN = 0;         // 其中有写回进展的会话数（分子）
   };
   bool addIntent(const std::string& text, uint32_t ts);   // 登记（active；同文任意状态=拒）
   void dropIntent(int i);
@@ -91,7 +113,18 @@ public:
   // 写回：action 0=进展 1=下一步 2=受阻 3=完成；命中=正文全等或互为包含；statusOut 回填终态
   bool goalUpdate(const std::string& textOrPrefix, uint8_t action,
                   const std::string& note, uint8_t* statusOut = nullptr);
-  int focusGoal() const;                   // 活跃目标里最久未推进的下标（魂会/表达优先级）
+  // P0-1 会话结算：一次目标工作会话结束后记账（workedN++，有写回则 progN++）。
+  // focusGoal 用 progN/(workN+1) 的学习进度斜率选题，而不是永远"最老优先"。
+  void goalAttempt(int i, bool progressed);
+  // P1-4 自定目标提案（autotelic-lite）：云端提案先入候选区，主人确认后才进目标板
+  // 返回 0=已受理 1=与现有目标重复 2=已在提案区 3=提案区满
+  int proposeGoal(const std::string& text, uint32_t ts);
+  int proposalCount() const;
+  std::string proposalAt(int i) const;
+  std::string proposalsLine() const;              // 快照用（最多 3 条，短行）
+  bool acceptLatestProposal(std::string* out = nullptr, uint32_t ts = 0);  // 主人确认入板
+  int dropStaleProposals(uint32_t nowTs);         // 7 天未确认→丢弃，返回丢弃数
+  int focusGoal() const;                   // 学习进度×停滞度综合最高者（魂会/表达优先级）
   int activeGoalAt(int slot, int maxSlots) const;  // 第 slot 个活跃目标的下标（-1=越界）
   int activeGoalCount() const;             // 活跃目标数（提醒轮转用）
   bool goalBrief(int i, std::string& text, std::string& lastProg, std::string& next) const;
@@ -161,6 +194,29 @@ private:
   void loadGoals();                        // 装载 + 旧 /mem/intents.txt 一次性迁移
   void saveGoals();                        // 调用方持锁
   bool loadEvolution();
+
+  // P1-4 目标提案（同一把 intentsMux_ 保护；独立文件 /mem/proposals.txt）
+  struct Proposal { std::string text; uint32_t ts = 0; };
+  Proposal props_[3];
+  int propN_ = 0;
+  void loadProposals();
+  void saveProposals();
+
+  // P0-4 工作空间竞争（单一写者=心跳；锁用 intentsMux_ 防 MCP 侧偶发读）
+  struct WsCand { std::string kind; std::string text; float sal = 0; uint32_t born = 0; };
+  static const int WS_MAX = 4;
+  WsCand ws_[WS_MAX];
+  int wsN_ = 0;
+  std::string wsWinnerKind_;
+  std::string wsWinnerText_;
+  static const int WS_RING = 12;
+  uint32_t wsSwitchMs_[WS_RING] = {0};
+  uint8_t wsSwitchHead_ = 0;
+  uint32_t wsSwitchTotal_ = 0;
+
+  // P0-3 效价 / P2-1 预期先验
+  float valence_ = 0.55f;
+  float expPrior_ = 0.5f;
 };
 
 extern Cognition mind;

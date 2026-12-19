@@ -74,6 +74,23 @@ static void parse_wt(const std::string& l, float& w, float& fresh) {
   fresh = 1.0f / (1.0f + ageDay);
 }
 
+// P1-2 行内重要性（旧记录没有 "i" 字段=2，向后兼容）
+static int parse_imp(const std::string& l) {
+  size_t ip = l.find("\"i\":");
+  if (ip == std::string::npos) return 2;
+  int v = atoi(l.c_str() + ip + 4);
+  return (v < 1 || v > 5) ? 2 : v;
+}
+
+// 目标标签（仅目标工作事件有；无标签返回空）
+static std::string parse_gtag(const std::string& l) {
+  size_t gp = l.find("\"g\":\"");
+  if (gp == std::string::npos) return "";
+  size_t vs = gp + 5, ve = l.find('"', vs);
+  if (ve == std::string::npos || ve == vs) return "";
+  return sanitize_utf8(l.substr(vs, ve - vs));
+}
+
 static std::string parse_mood(const std::string& l) {
   size_t mp = l.find("\"m\":\"");
   if (mp == std::string::npos) return "";
@@ -154,7 +171,8 @@ bool MemorySystem::begin() {
 // ================= append（残尾检查+清洗+写失败不计数，v3.76e 语义） =================
 // 调用方持锁（logEvent）。单条落盘上限 400B：一条超长语音识别文本曾能把整文件
 // 推进入不必要的大文件区间——记忆要的是要点，不是逐字稿。
-void MemorySystem::appendEpisodic(const char* role, const std::string& rawText) {
+void MemorySystem::appendEpisodic(const char* role, const std::string& rawText,
+                                  uint8_t imp, const std::string& goal) {
   // 残尾检查：上次断电的无换行半行会让本条拼接成损坏行
   // （fs_last_char 只读末 1 字节——原全文件读每条消息 70KB+，心跳任务高频路径）
   {
@@ -162,10 +180,18 @@ void MemorySystem::appendEpisodic(const char* role, const std::string& rawText) 
       fs_append(EP_PATH, "\n");
   }
   std::string text = sanitize_utf8(utf8_cut(rawText, 400));
+  if (imp < 1) imp = 1;
+  if (imp > 5) imp = 5;
   time_t now = time(nullptr);
   uint32_t t = (now > 1700000000) ? (uint32_t)now : 0;
   std::string rec = std::string("{\"t\":") + std::to_string(t) + ",\"r\":\"" + role +
-                    "\",\"w\":1.0,\"m\":\"" + mind.moodKey() + "\",\"x\":\"" + json_escape(text) + "\"}\n";
+                    "\",\"w\":1.0,\"m\":\"" + mind.moodKey() + "\",\"i\":" +
+                    std::to_string((unsigned)imp) + ",";
+  if (!goal.empty()) {
+    std::string g = sanitize_utf8(utf8_cut(goal, 24));
+    rec += "\"g\":\"" + json_escape(g) + "\",";
+  }
+  rec += "\"x\":\"" + json_escape(text) + "\"}\n";
   if (!fs_append(EP_PATH, rec)) {
     ESP_LOGE(TAG, "episode 写入失败（盘满？）");
     return;
@@ -221,14 +247,37 @@ void MemorySystem::rewriteEpisodicByScore() {
 }
 
 // ================= logEvent / recentContext / recentTurns =================
+// P1-2 写时重要性：不调 LLM、不额外读盘，只看角色和事件标记（1..5）。
+// 检索时 importance 与新鲜度/关键词并列加权，夜间淘汰也可按 i 提权。
+static uint8_t importance_of(const char* role, const std::string& text) {
+  uint8_t imp = 2;
+  if (std::strcmp(role, "user") == 0) imp = 3;
+  if (text.find("【黑匣子】") != std::string::npos) imp = 5;
+  else if (text.find("【目标推进】") != std::string::npos ||
+           text.find("【目标空转】") != std::string::npos ||
+           text.find("【目标入板】") != std::string::npos ||
+           text.find("【看见】") != std::string::npos) imp = 4;
+  else if (text.find("【主人要我记住】") != std::string::npos ||
+           text.find("【内省】") != std::string::npos ||
+           text.find("【教训转正】") != std::string::npos) imp = 3;
+  return imp;
+}
+
 void MemorySystem::logEvent(const char* role, const std::string& text) {
+  logGoalEvent(role, text, "");
+}
+
+void MemorySystem::logGoalEvent(const char* role, const std::string& text,
+                                const std::string& goal) {
   std::lock_guard<std::recursive_mutex> g(mux_);
   std::string tmp = std::string(role) + ":" + sanitize_utf8(text);
   if (tmp.length() > 160) tmp = utf8_cut(tmp, 160);
   work_[workHead_] = tmp;
   workHead_ = (workHead_ + 1) % WORK_MAX;
   if (workLen_ < WORK_MAX) workLen_++;
-  appendEpisodic(role, text);
+  uint8_t imp = importance_of(role, text);
+  if (!goal.empty() && imp < 3) imp = 3;   // 带目标标签的事件至少中等重要
+  appendEpisodic(role, text, imp, goal);
 }
 
 std::string MemorySystem::recentContext(int maxChars) {
@@ -291,7 +340,9 @@ std::string MemorySystem::recallSmart(const std::string& query, int maxChars, bo
     effChars = (int)(maxChars * depth);
     if (effChars < 120) effChars = 120;
   }
-  std::string it0 = mind.intent(0);
+  // 当前焦点目标（MAGELLAN-lite 选题）：召回按目标标签加权，而不只是 intent(0)
+  int fg = mind.focusGoal();
+  std::string it0 = fg >= 0 ? mind.intent(fg) : mind.intent(0);
   std::string curMood = mind.moodKey();
   std::string rel = relationsFor(query, it0, 2);
 
@@ -311,9 +362,15 @@ std::string MemorySystem::recallSmart(const std::string& query, int maxChars, bo
     float fw, fr;
     parse_wt(l, fw, fr);
     float wn = (fw > 3 ? 3 : fw) / 3.0f;
+    float iw = (parse_imp(l) - 1) / 4.0f;   // 0..1：写时重要性（P1-2）
     float ib = bigram_mostly_in(it0, l) ? 0.10f : 0.0f;
     float mb = (curMood != "calm" && parse_mood(l) == curMood) ? 0.06f : 0.0f;
-    hits.push_back({off, l.size(), wn * 0.5f + fr * 0.5f + ib + mb});
+    // 目标标签命中：这条记忆属于当前焦点目标（无需 LLM 的 goal 域检索）
+    std::string gt = parse_gtag(l);
+    float gb = (!it0.empty() && !gt.empty() && bigram_mostly_in(gt, it0)) ? 0.10f : 0.0f;
+    // recency×importance×relevance 三项加权（旧权重 0.5/0.5，新增重要性维度）
+    hits.push_back({off, l.size(),
+                    wn * 0.35f + fr * 0.35f + iw * 0.30f + ib + mb + gb});
   }
   if (hits.empty()) {
     heap_caps_free(all);
@@ -772,6 +829,7 @@ void MemorySystem::clearAll() {
   fs_remove("/mem/semantic.txt");
   fs_remove(REL_PATH);
   fs_remove("/mem/intents.txt");
+  fs_remove("/mem/proposals.txt");
   fs_remove("/mem/feedback.jsonl");
   count_ = 0; workLen_ = 0; workHead_ = 0;
 }

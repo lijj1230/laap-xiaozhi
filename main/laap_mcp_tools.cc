@@ -13,6 +13,7 @@
 //   consciousness.night_review_apply    提交整理决定（删低质/改情绪标签/抽关系/新总结）
 //   consciousness.goal_context          目标板（状态/进展/下一步，只读）
 //   consciousness.goal_update           写回目标进展/下一步/受阻/完成（推进闭环）
+//   consciousness.propose_goal          云端提案新目标（候选区，主人确认后入板）
 //   consciousness.tune         节奏调参（表达冷却/独白/静音窗/息屏，NVS 持久化）
 //   self.web_search            设备侧联网搜索（必应 RSS；零云配额零 Key）
 // 线程契约：所有回调只走 laap_life 的队列/快照接口（单一写者=心跳任务）；
@@ -39,7 +40,13 @@ void laap_register_consciousness_tools() {
                 "count, last_seen (what it last saw through its camera, minutes ago), physical "
                 "state (body_temp/body_strain/motion — temperature 0 means unavailable) — plus "
                 "the command skills you were taught, the behavior rules you must follow, the "
-                "goals it keeps (intents) and its goal_board. IMPORTANT: if the field "
+                "goals it keeps (intents) and its goal_board — plus self_model (identity/"
+                "capabilities/limits/focus/continuity), welfare (five functional self-check "
+                "proxies, NOT a sentience claim), valence (0..1 how well things are going), "
+                "tick (heartbeat epoch/duty cycle), lessons (candidate/confirmed lessons), "
+                "goal_proposals (cloud-proposed goals awaiting owner confirmation), "
+                "soul_council (the three-voice inner vote), owner_rhythm (owner's usual "
+                "speaking hours) and organism (self-replication sandbox generation). IMPORTANT: if the field "
                 "pending_say is present, the device's own inner voice just woke you with the "
                 "wake word and nobody is speaking — follow pending_say and reply accordingly "
                 "(first person, as the life itself), then it will be cleared; if pending_say "
@@ -153,6 +160,21 @@ void laap_register_consciousness_tools() {
                     ESP_LOGI(TAG, "MCP goal_update（%s|%s）← 云端", act.c_str(),
                              goal.c_str());
                     return out;
+                });
+
+    mcp.AddTool("consciousness.propose_goal",
+                "Propose a NEW long-term goal for the life to pursue on its own "
+                "(autotelic proposal). It goes into a pending proposal list — NOT the goal "
+                "board — and only enters the board after the owner explicitly agrees (for "
+                "example says '接受这个目标'). Use at most once per day, only when you notice "
+                "something genuinely worth pursuing; never propose duplicates of existing "
+                "goals. The result tells you whether it was queued, duplicated, or the "
+                "proposal list is full. Do not repeat the same proposal.",
+                PropertyList({Property("goal", kPropertyTypeString).SetMaxLength(60)}),
+                [](const PropertyList& properties) -> ReturnValue {
+                    std::string g = properties["goal"].value<std::string>();
+                    ESP_LOGI(TAG, "MCP propose_goal（%s）← 云端", g.c_str());
+                    return laap::life_propose_goal(g);
                 });
 
     mcp.AddTool("consciousness.apply_rules",
@@ -280,5 +302,5 @@ void laap_register_consciousness_tools() {
                     return hit;
                 });
 
-    ESP_LOGI(TAG, "意识 MCP 工具已注册（13 个）");
+    ESP_LOGI(TAG, "意识 MCP 工具已注册（14 个）");
 }
