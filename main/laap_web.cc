@@ -77,12 +77,12 @@ pre{white-space:pre-wrap;word-break:break-all;font-size:12.5px;line-height:1.5;m
 <section class="card"><h2>配置（NVS · 与语音调参同源）</h2><div class="cfg" id="cfg"></div>
 <div class="actions"><button onclick="saveCfg()">保存</button><span id="cfgmsg" class="ok"></span></div></section>
 <section class="card wide"><h2>搜索</h2>
-<div class="actions"><input id="q" placeholder="关键词…" style="flex:1"><button onclick="doSearch()">搜记忆</button><button class="ghost" onclick="doWebSearch()">搜网络（设备）</button></div>
+<div class="actions"><input id="q" placeholder="关键词…" style="flex:1"><button onclick="doSearch()">搜记忆</button><button class="ghost" onclick="doWebSearch()">搜网络（设备）</button><button class="ghost" onclick="doPaperSearch()">搜论文（设备）</button></div>
 <pre id="mres"></pre></section>
 <section class="card wide"><h2>目标板与提案</h2>
 <div id="board" style="font-size:13px;line-height:1.6;color:#c9cfda;white-space:pre-wrap"></div>
 <div id="props" style="font-size:13px;line-height:1.6;margin-top:6px"></div>
-<div class="actions"><button class="ghost" onclick="dropProp()">删最新提案</button><button class="ghost" onclick="clearProps()">清空全部提案</button><span id="propmsg" class="ok"></span></div></section>
+<div class="actions"><button onclick="acceptProp()">接受最新提案</button><button class="ghost" onclick="dropProp()">删最新提案</button><button class="ghost" onclick="clearProps()">清空全部提案</button><span id="propmsg" class="ok"></span></div></section>
 <section class="card wide"><h2>最近记忆（对话 / 事件 / 看见）</h2><pre id="chat"></pre></section>
 <section class="card wide"><h2>技能 · 规则 · 目标</h2><pre id="prompt"></pre></section>
 </div></div>
@@ -147,6 +147,9 @@ async function doSearch(){const q=$('q').value;if(!q)return;$('mres').textConten
  try{$('mres').textContent='【记忆】'+ (JSON.parse(await j('/api/memory?q='+encodeURIComponent(q))).text||'（无结果）')}catch(e){$('mres').textContent='搜索失败'}}
 async function doWebSearch(){const q=$('q').value;if(!q)return;$('mres').textContent='设备联网搜索中（最多 8 秒）…';
  try{$('mres').textContent='【网络】'+JSON.parse(await j('/api/websearch?q='+encodeURIComponent(q))).text}catch(e){$('mres').textContent='搜索失败'}}
+async function doPaperSearch(){const q=$('q').value;if(!q)return;$('mres').textContent='设备论文检索中（Crossref，最多 8 秒；建议英文关键词）…';
+ try{$('mres').textContent='【论文】'+JSON.parse(await j('/api/papersearch?q='+encodeURIComponent(q))).text}catch(e){$('mres').textContent='检索失败'}}
+async function acceptProp(){try{const r=JSON.parse(await j('/api/proposals?accept=1',{method:'POST'}));$('propmsg').textContent=r.done?'已入目标板：'+r.accepted:'（没有可接受的提案）';loadStatus();setTimeout(()=>$('propmsg').textContent='',3000)}catch(e){$('propmsg').textContent='失败'}}
 async function dropProp(){try{await j('/api/proposals?drop=1',{method:'POST'});$('propmsg').textContent='已删最新';loadStatus();setTimeout(()=>$('propmsg').textContent='',2000)}catch(e){$('propmsg').textContent='失败'}}
 async function clearProps(){try{await j('/api/proposals?clear=1',{method:'POST'});$('propmsg').textContent='已清空';loadStatus();setTimeout(()=>$('propmsg').textContent='',2000)}catch(e){$('propmsg').textContent='失败'}}
 async function loadChat(){try{const t=JSON.parse(await j('/api/chat?n=120')).text;
@@ -264,7 +267,11 @@ static esp_err_t h_memory(httpd_req_t* req) {
   if (!url_get(req, "q", q, sizeof(q)) || q[0] == 0)
     return send_json(req, std::string("{\"text\":\"（缺少 q 参数）\"}"));
   std::string hit = laap::life_recall(q, 500);
-  return send_json(req, json_str_field(hit.empty() ? "（记忆里没有找到相关内容）" : hit));
+  // 搜记忆是关键词精确匹配：旧条目可能已被权重淘汰（300 条上限），
+  // 提示换词或改用论文/网络搜索（2026-12-20 用户反馈"搜索会失败"）
+  return send_json(req, json_str_field(
+      hit.empty() ? "（记忆里没有找到：关键词是精确匹配，旧条目可能已按权重淘汰——换个词，"
+                    "或用「搜论文/搜网络」）" : hit));
 }
 
 static esp_err_t h_websearch(httpd_req_t* req) {
@@ -421,24 +428,28 @@ static esp_err_t h_skills_post(httpd_req_t* req) {
   return send_json(req, out);
 }
 
-// POST /api/proposals?clear=1：PC 侧清空目标提案区（主人拒绝提案的兜底通道——
-// 语音"清空提案"同效；2026-12-20 此前提案没有任何删除入口）
+// POST /api/proposals?clear=1|drop=1|accept=1：PC 侧处理目标提案
+// （accept=最新提案入目标板；drop=删最新；clear=清空。语音有同效口令）
 static esp_err_t h_proposals_post(httpd_req_t* req) {
   char q[64] = {0};
-  int cleared = -1;
+  int done = -1;
+  std::string accepted;
   if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
     char v[8] = {0};
     if (httpd_query_key_value(q, "clear", v, sizeof(v)) == ESP_OK) {
-      cleared = laap::mind.clearProposals();
+      done = laap::mind.clearProposals();
     } else if (httpd_query_key_value(q, "drop", v, sizeof(v)) == ESP_OK) {
       std::string pt;
-      cleared = laap::mind.dropLatestProposal(&pt) ? 1 : 0;
+      done = laap::mind.dropLatestProposal(&pt) ? 1 : 0;
+    } else if (httpd_query_key_value(q, "accept", v, sizeof(v)) == ESP_OK) {
+      done = laap::mind.acceptLatestProposal(&accepted, (uint32_t)time(nullptr)) ? 1 : 0;
     }
   }
-  if (cleared < 0) return send_json(req, "{\"error\":\"use ?clear=1 or ?drop=1\"}");
-  std::string out = "{\"ok\":true,\"removed\":" + std::to_string(cleared) +
-                    ",\"left\":\"" + laap::json_escape(laap::mind.proposalsLine()) + "\"}";
-  ESP_LOGI(TAG, "面板处理提案：removed=%d", cleared);
+  if (done < 0) return send_json(req, "{\"error\":\"use ?clear=1|drop=1|accept=1\"}");
+  std::string out = "{\"ok\":true,\"done\":" + std::to_string(done) +
+                    ",\"accepted\":\"" + laap::json_escape(accepted) +
+                    "\",\"left\":\"" + laap::json_escape(laap::mind.proposalsLine()) + "\"}";
+  ESP_LOGI(TAG, "面板处理提案：done=%d accepted=%s", done, accepted.c_str());
   return send_json(req, out);
 }
 
