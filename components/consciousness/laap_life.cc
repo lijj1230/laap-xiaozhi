@@ -130,11 +130,23 @@ void life_screen_wake() {
 }
 
 // A 通道①：stt（主人说的话）。同文 180s 去重——MCP log_turn 送来的 user_text 是同一句
+// 唤醒词回声防御（2026-12-20）：语音唤醒（detect）会把"你好小智"回显成 stt；
+// 播放音乐/自唤醒时歌词也会被误识别成唤醒词——这类只是噪音，不记记忆
+// （真实说完唤醒词后的内容会以独立语句到达，不受影响）
+static bool is_wake_echo(const std::string& t) {
+  static const char* k[] = {"你好小智", "你好，小智", "你好小智。", "小智小智",
+                            "嗨小智",  "你好小智！", "你好小智，", nullptr};
+  for (int i = 0; k[i]; i++)
+    if (t == k[i]) return true;
+  return false;
+}
+
 void life_note_user(const std::string& text) {
   if (text.empty()) return;
   // 自家注入回声防御：服务端会把 detect 文本回显成 stt——那不是主人说话，不记账
   if (text.rfind("（设备固件自动注入", 0) == 0) return;
   if (text.rfind(KNOCK, 0) == 0) return;   // 心声门铃的回声
+  if (is_wake_echo(text)) return;          // 唤醒词回声/自唤醒噪音
   uint32_t nowMs = (uint32_t)(esp_timer_get_time() / 1000LL);
   std::lock_guard<std::mutex> g(s_noteMux);
   if (text == s_lastUserText && nowMs - s_lastUserTs < 180000UL) return;   // B 通道的重复
