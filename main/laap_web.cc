@@ -79,6 +79,10 @@ pre{white-space:pre-wrap;word-break:break-all;font-size:12.5px;line-height:1.5;m
 <section class="card wide"><h2>搜索</h2>
 <div class="actions"><input id="q" placeholder="关键词…" style="flex:1"><button onclick="doSearch()">搜记忆</button><button class="ghost" onclick="doWebSearch()">搜网络（设备）</button></div>
 <pre id="mres"></pre></section>
+<section class="card wide"><h2>目标板与提案</h2>
+<div id="board" style="font-size:13px;line-height:1.6;color:#c9cfda;white-space:pre-wrap"></div>
+<div id="props" style="font-size:13px;line-height:1.6;margin-top:6px"></div>
+<div class="actions"><button class="ghost" onclick="dropProp()">删最新提案</button><button class="ghost" onclick="clearProps()">清空全部提案</button><span id="propmsg" class="ok"></span></div></section>
 <section class="card wide"><h2>最近记忆（对话 / 事件 / 看见）</h2><pre id="chat"></pre></section>
 <section class="card wide"><h2>技能 · 规则 · 目标</h2><pre id="prompt"></pre></section>
 </div></div>
@@ -109,6 +113,11 @@ function renderStatus(s){try{s=JSON.parse(s)}catch(e){$('status').textContent=s;
  if(s.pending_say)h+=row('待说心声',s.pending_say);
  if(s.rhythm)h+=row('节奏',s.rhythm);
  $('status').innerHTML=h;
+ // 目标板与提案（2026-12-20：此前只存在于 /api/status 原始 JSON，面板不可见）
+ $('board').textContent=s.goal_board||'（目标板为空）';
+ $('props').innerHTML=s.goal_proposals
+  ?'<span style="color:var(--accent)">待确认提案：</span>'+esc(s.goal_proposals)
+  :'<span style="color:var(--dim)">（没有待确认的提案）</span>';
  const n=s.needs||{};
  const cols={energy:'#f0b34e',curiosity:'#b58cff',social:'#ff8fb1',security:'#6b9dff',expression:'#5fd08a'};
  const labs={energy:'能量',curiosity:'好奇',social:'社交',security:'安全',expression:'表达'};
@@ -138,6 +147,8 @@ async function doSearch(){const q=$('q').value;if(!q)return;$('mres').textConten
  try{$('mres').textContent='【记忆】'+ (JSON.parse(await j('/api/memory?q='+encodeURIComponent(q))).text||'（无结果）')}catch(e){$('mres').textContent='搜索失败'}}
 async function doWebSearch(){const q=$('q').value;if(!q)return;$('mres').textContent='设备联网搜索中（最多 8 秒）…';
  try{$('mres').textContent='【网络】'+JSON.parse(await j('/api/websearch?q='+encodeURIComponent(q))).text}catch(e){$('mres').textContent='搜索失败'}}
+async function dropProp(){try{await j('/api/proposals?drop=1',{method:'POST'});$('propmsg').textContent='已删最新';loadStatus();setTimeout(()=>$('propmsg').textContent='',2000)}catch(e){$('propmsg').textContent='失败'}}
+async function clearProps(){try{await j('/api/proposals?clear=1',{method:'POST'});$('propmsg').textContent='已清空';loadStatus();setTimeout(()=>$('propmsg').textContent='',2000)}catch(e){$('propmsg').textContent='失败'}}
 async function loadChat(){try{const t=JSON.parse(await j('/api/chat?n=120')).text;
  // 倒序展示：最新在最上面（行首是 "12. {...}"，按行号降序重排）
  const rows=t.split('\n').filter(Boolean).reverse();
