@@ -253,6 +253,7 @@ static uint8_t importance_of(const char* role, const std::string& text) {
   uint8_t imp = 2;
   if (std::strcmp(role, "user") == 0) imp = 3;
   if (text.find("【黑匣子】") != std::string::npos) imp = 5;
+  else if (text.find("【进化提案】") != std::string::npos) imp = 5;   // PC 侧收割目标，永不低分
   else if (text.find("【目标推进】") != std::string::npos ||
            text.find("【目标空转】") != std::string::npos ||
            text.find("【目标入板】") != std::string::npos ||

@@ -14,6 +14,9 @@ class LaapSearch {
 public:
   // 返回 ≤maxLen 字节知识文本（"标题：摘要；…"，按查询相关度排序）；失败/无结果返回 ""
   std::string search(const std::string& query, int maxHit = 5, int maxLen = 800);
+  // 学术检索（Crossref，免密钥零配额；arXiv 现网 HTTPS 被墙，2026-12-20 实测）。
+  // 英文关键词 → ≤maxPapers 篇论文（标题/一作/年份/摘要节选/DOI）；失败返回 ""
+  std::string searchPapers(const std::string& query, int maxPapers = 3, int maxLen = 900);
   std::string lastError;
 
 private:

@@ -39,6 +39,9 @@ void life_note_cloud_emotion(const std::string& mood);
 std::string life_status_snapshot();              // 意识状态 JSON（mutex 快照，无撕裂）
 std::string life_recall(const std::string& query, int maxChars);  // 关键词召回
 bool life_remember(const std::string& fragment); // 记忆强化（权重 +0.5）
+// 进化提案（P1.5）：学习中发现的可改进固件/能力的想法 → i=5 高重要性记忆，
+// PC 侧下次连设备时经 /api/memory?q=进化提案 收割 → 仿真/改码/烧录
+bool life_record_insight(const std::string& insight);
 bool life_teach_skill(const std::string& trigger, const std::string& instruction);
 std::string life_apply_rules(const std::string& rulesText);   // 合并语义；返回当前完整规则表
 std::string life_add_intent(const std::string& text);         // 返回可读结果（含"已存在"）

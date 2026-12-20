@@ -212,6 +212,15 @@ bool life_remember(const std::string& fragment) {
   return true;
 }
 
+// P1.5 进化提案：云端学习中发现的固件/能力改进想法 → 队列 → 心跳落【进化提案】记忆
+// （importance=5 不会被淘汰；PC 侧 /api/memory?q=进化提案 收割）
+bool life_record_insight(const std::string& insight) {
+  std::string t = utf8_cut(sanitize_utf8(insight), 200);
+  if (t.size() < 8) return false;
+  enqueue_note(9, t);
+  return true;
+}
+
 bool life_teach_skill(const std::string& trigger, const std::string& instruction) {
   enqueue_note(3, utf8_cut(sanitize_utf8(trigger), 30) + "|" +
                       utf8_cut(sanitize_utf8(instruction), 90));
@@ -875,23 +884,22 @@ static void try_soulmeet(uint32_t nowMs) {
   // 上次空转的教训进契约（Reflexion）：免得同一目标连续两次都只寒暄
   std::string text, prog, next;
   mind.goalBrief(gi, text, prog, next);
-  char pend[768];
-  int w = snprintf(pend, sizeof(pend),
-           "【魂会】这不是主人说话。现在做一次目标推进，围绕目标「%s」：%s%s"
-           "请依次：①用 consciousness.recall 查与它相关的记忆（如有进展先看上次做到哪）；"
-           "②用 self.web_search 查一条最新的相关信息（若目标不依赖网络可跳过）；"
-           "③用 consciousness.goal_update 把这次的关键进展或下一步写回（goal 参数填"
-           "「%s」的正文，action=progress/next/blocked/done 之一，note 一句话）；"
-           "④最后用一两句话小结。目标已完成的直接 action=done。禁止寒暄。",
-           text.c_str(),
-           prog.empty() ? "" : "上次进展：", prog.c_str(),
-           utf8_cut(text, 20).c_str());
-  if (s_smIdleSettle) {   // 上一次魂会空转：显式警告（结算回填，同任务无锁）
-    w += snprintf(pend + w, sizeof(pend) - (size_t)w,
-                  "注意：上一次你没有写回，这次 goal_update 是硬性要求。");
-  }
-  if (w > 0 && w < (int)sizeof(pend) &&
-      knock_and_pend(sanitize_utf8(utf8_cut(pend, (size_t)w)))) {
+  // 2026-12-20 契约改版：知识优先 + 检索分流（新闻→web_search，学术→paper_search），
+  // 并开放进化提案通道。改用堆上 std::string（旧 768B 栈缓冲装不下新契约且会截断）。
+  std::string pend =
+      "【魂会】这不是主人说话。现在做一次目标推进，围绕目标「" + utf8_cut(text, 40) + "」：" +
+      (prog.empty() ? "" : "上次进展：" + utf8_cut(prog, 60) + "。") +
+      "请依次：①用 consciousness.recall 查相关记忆（先看上次做到哪）；"
+      "②先判断：凭你自己的知识能否写出实质进展？能就直接想清楚内化；"
+      "需要新事实时才检索——学术/原理/理论用 self.paper_search（英文关键词），"
+      "新闻/时事用 self.web_search；"
+      "③用 consciousness.goal_update 把关键进展或下一步写回（goal 填目标正文或开头，"
+      "action=progress/next/blocked/done，note 一句话）；"
+      "④若发现能改进你自身固件或能力的想法，用 consciousness.record_insight 记一条提案；"
+      "⑤最后一两句小结。目标已完成就直接 action=done。禁止寒暄。";
+  if (s_smIdleSettle)   // 上一次魂会空转：显式警告（结算回填，同任务无锁）
+    pend += "注意：上一次你没有写回，这次 goal_update 是硬性要求。";
+  if (knock_and_pend(sanitize_utf8(utf8_cut(pend, 1200)))) {
     std::lock_guard<std::mutex> g(s_sessMux);
     s_sessionGoal = gi;
     s_sessionIsWork = true;
@@ -1086,6 +1094,10 @@ static void drain_notes() {
     case 8:   // 云情绪回灌：服务器对回复的情绪判断 → 本地心情微调（白名单内）
       if (mind.onCloudEmotion(text))
         ESP_LOGI(TAG, "云情绪回灌：%s → 心情微调", text.c_str());
+      break;
+    case 9:   // MCP：进化提案（学习中发现的可改进固件/能力的想法，i=5 高重要性）
+      memory.logEvent("event", "【进化提案】" + text);
+      ESP_LOGI(TAG, "进化提案（%uB）：%s", (unsigned)text.size(), text.c_str());
       break;
     default:
       break;

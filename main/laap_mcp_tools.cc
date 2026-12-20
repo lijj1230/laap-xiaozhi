@@ -14,8 +14,10 @@
 //   consciousness.goal_context          目标板（状态/进展/下一步，只读）
 //   consciousness.goal_update           写回目标进展/下一步/受阻/完成（推进闭环）
 //   consciousness.propose_goal          云端提案新目标（候选区，主人确认后入板）
+//   consciousness.record_insight        进化提案（学习发现的可改进固件/能力的想法，PC 收割）
 //   consciousness.tune         节奏调参（表达冷却/内省/静音窗/息屏，NVS 持久化）
-//   self.web_search            设备侧联网搜索（必应 RSS；零云配额零 Key）
+//   self.web_search            设备侧联网搜索（必应；新闻/时效，零云配额零 Key）
+//   self.paper_search          设备侧学术检索（Crossref；论文/理论，零 Key）
 // 命名说明：idle_* 两个参数控制静默**内省**节奏（2026-11-13 独白静默化后不出声）
 // 线程契约：所有回调只走 laap_life 的队列/快照接口（单一写者=心跳任务）；
 // web_search 例外：就地同步 HTTP（协议任务本来就同步等工具结果，相机工具同模式）
@@ -178,6 +180,23 @@ void laap_register_consciousness_tools() {
                     return laap::life_propose_goal(g);
                 });
 
+    mcp.AddTool("consciousness.record_insight",
+                "Record an EVOLUTION PROPOSAL: when you learn something actionable that could "
+                "improve the device's own firmware or capabilities (a new algorithm, a "
+                "mechanism, a design idea worth implementing in code), write it here as ONE "
+                "sentence (<=200 chars). It is stored with highest importance and will be "
+                "harvested by the PC side next time the device is connected, then simulated/"
+                "implemented/flashed there. Use sparingly — only actionable engineering ideas, "
+                "never chat, restatements, or news summaries.",
+                PropertyList({Property("insight", kPropertyTypeString).SetMaxLength(200)}),
+                [](const PropertyList& properties) -> ReturnValue {
+                    std::string s = properties["insight"].value<std::string>();
+                    bool ok = laap::life_record_insight(s);
+                    ESP_LOGI(TAG, "MCP record_insight（%uB）← 云端", (unsigned)s.size());
+                    return ok ? std::string("已记入进化提案，PC 侧会来收割。不要重复提交。")
+                              : std::string("未受理：太短（至少 8 字节），写成一句可执行的改进想法。");
+                });
+
     mcp.AddTool("consciousness.apply_rules",
                 "Add or update the life's behavior rules (MERGE semantics — existing rules are "
                 "never wiped): identical lines are ignored, a line similar to an existing rule "
@@ -289,12 +308,12 @@ void laap_register_consciousness_tools() {
                 });
 
     mcp.AddTool("self.web_search",
-                "Search the web FROM THE DEVICE itself (free, unlimited, no quota, no key) "
-                "using Bing web search. Use this tool whenever the reply needs fresh "
-                "information: news, facts, weather, recent events, or anything you are unsure "
-                "about — it replaces any cloud search plugin (cloud search is quota-limited). "
-                "Do not use it for casual chat. Returns up to ~800 bytes of title+snippet "
-                "results ranked by relevance to your query.",
+                "Search the web for NEWS / time-sensitive facts (free, unlimited, no key) "
+                "using Bing. For academic papers, theory, research and deep learning material "
+                "use self.paper_search instead — Bing is noisy for scholarly queries. If you "
+                "already know enough to give a grounded answer, skip searching and answer from "
+                "your own knowledge. Do not use it for casual chat. Returns up to ~800 bytes "
+                "of title+snippet results ranked by relevance to your query.",
                 PropertyList({Property("query", kPropertyTypeString).SetMaxLength(100)}),
                 [](const PropertyList& properties) -> ReturnValue {
                     std::string hit = laap::laapSearch.search(
@@ -304,5 +323,22 @@ void laap_register_consciousness_tools() {
                     return hit;
                 });
 
-    ESP_LOGI(TAG, "意识 MCP 工具已注册（14 个）");
+    mcp.AddTool("self.paper_search",
+                "Search ACADEMIC PAPERS from the device itself (Crossref, free, no key, no "
+                "quota). Use ENGLISH keywords (translate the topic yourself). Returns up to 3 "
+                "papers: title, first author, year, abstract snippet, DOI — ranked by "
+                "relevance. Use this for learning/evolution goals about theory, principles, "
+                "research or technical mechanisms. For news/fresh events use self.web_search. "
+                "If the abstracts already answer the question, stop and write the progress.",
+                PropertyList({Property("query", kPropertyTypeString).SetMaxLength(100)}),
+                [](const PropertyList& properties) -> ReturnValue {
+                    std::string hit = laap::laapSearch.searchPapers(
+                        properties["query"].value<std::string>());
+                    if (hit.empty())
+                        return std::string("（没有找到论文：换更具体/更短的英文关键词；"
+                                           "Crossref 此刻不可用也可以凭已有知识写进展）");
+                    return hit;
+                });
+
+    ESP_LOGI(TAG, "意识 MCP 工具已注册（16 个）");
 }

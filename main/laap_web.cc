@@ -265,6 +265,15 @@ static esp_err_t h_websearch(httpd_req_t* req) {
   return send_json(req, json_str_field(hit.empty() ? "（无结果或网络暂不可用）" : hit));
 }
 
+static esp_err_t h_papersearch(httpd_req_t* req) {
+  char q[160] = {0};
+  if (!url_get(req, "q", q, sizeof(q)) || q[0] == 0)
+    return send_json(req, std::string("{\"text\":\"（缺少 q 参数）\"}"));
+  // 面板在线测学术检索（与 self.paper_search 同源；Crossref 8s 预算）
+  std::string hit = laap::laapSearch.searchPapers(q);
+  return send_json(req, json_str_field(hit.empty() ? "（无结果或 Crossref 暂不可用）" : hit));
+}
+
 static esp_err_t h_prompt(httpd_req_t* req) {
   std::string out;
   std::string sk = laap::skills.promptLine();
@@ -423,6 +432,7 @@ static void web_task(void*) {
       {.uri = "/api/chat", .method = HTTP_GET, .handler = h_chat},
       {.uri = "/api/memory", .method = HTTP_GET, .handler = h_memory},
       {.uri = "/api/websearch", .method = HTTP_GET, .handler = h_websearch},
+      {.uri = "/api/papersearch", .method = HTTP_GET, .handler = h_papersearch},
       {.uri = "/api/prompt", .method = HTTP_GET, .handler = h_prompt},
       {.uri = "/api/config", .method = HTTP_GET, .handler = h_cfg_get},
       {.uri = "/api/config", .method = HTTP_POST, .handler = h_cfg_post},

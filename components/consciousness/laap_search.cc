@@ -13,6 +13,7 @@
 #include <cctype>
 #include <vector>
 #include <algorithm>
+#include "cJSON.h"   // Crossref JSON 解析（managed espressif__cjson）
 
 static const char* TAG = "laap_search";
 static const int SEARCH_BUDGET_MS = 8000;   // 协议任务阻塞上限（MCP 工具同步等结果）
@@ -296,6 +297,114 @@ std::string LaapSearch::search(const std::string& query, int maxHit, int maxLen)
   free(body);
   if (out.empty()) ESP_LOGW(TAG, "%s | 页头: %s", lastError.c_str(), head.c_str());
   else ESP_LOGI(TAG, "搜索「%s」→ %uB", query.c_str(), (unsigned)out.size());
+  return out;
+}
+
+// ================= 学术检索（Crossref，免密钥零配额）=================
+// 分流语义：学习/理论/原理类目标走这里；新闻/时事先用 web_search。
+// 输出每篇：标题（一作 年份）→ 摘要节选 → DOI，预算 900B。
+std::string LaapSearch::searchPapers(const std::string& query, int maxPapers, int maxLen) {
+  if (query.empty()) return "";
+  if (!mux_.try_lock()) {
+    ESP_LOGW(TAG, "论文检索正忙（另一任务占用），本次放弃");
+    return "";
+  }
+  std::lock_guard<std::mutex> g(mux_, std::adopt_lock);
+  lastError.clear();
+  if (maxPapers < 1) maxPapers = 3;
+  if (maxPapers > 5) maxPapers = 5;
+  std::string url = "https://api.crossref.org/works?query=" + url_encode(query) +
+                    "&rows=" + std::to_string(maxPapers) +
+                    "&select=title,author,published,abstract,DOI&sort=relevance";
+  // 3 篇+摘要的 JSON 约 6~15KB：PSRAM 缓冲（内部堆留给 TLS 握手）
+  const int BODY = 48000;
+  char* body = (char*)heap_caps_malloc(BODY, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (body == nullptr) body = (char*)malloc(BODY);
+  if (body == nullptr) {
+    lastError = "响应缓冲分配失败";
+    ESP_LOGW(TAG, "%s", lastError.c_str());
+    return "";
+  }
+  int bodyLen = 0;
+  bool ok = http_get_buf(url, SEARCH_BUDGET_MS, body, BODY, bodyLen);
+  std::string out;
+  if (ok) {
+    cJSON* root = cJSON_ParseWithLength(body, (size_t)bodyLen);
+    if (root != nullptr) {
+      cJSON* msg = cJSON_GetObjectItem(root, "message");
+      cJSON* items = msg ? cJSON_GetObjectItem(msg, "items") : nullptr;
+      int n = 0;
+      cJSON* it = nullptr;
+      cJSON_ArrayForEach(it, items) {
+        if (n >= maxPapers || out.size() >= (size_t)maxLen) break;
+        std::string title;
+        cJSON* tarr = cJSON_GetObjectItem(it, "title");
+        if (cJSON_IsArray(tarr)) {
+          cJSON* t0 = cJSON_GetArrayItem(tarr, 0);
+          if (cJSON_IsString(t0) && t0->valuestring) title = t0->valuestring;
+        }
+        if (title.empty()) continue;
+        std::string who;
+        cJSON* aarr = cJSON_GetObjectItem(it, "author");
+        if (cJSON_IsArray(aarr)) {
+          cJSON* a0 = cJSON_GetArrayItem(aarr, 0);
+          if (cJSON_IsObject(a0)) {
+            cJSON* fam = cJSON_GetObjectItem(a0, "family");
+            if (cJSON_IsString(fam) && fam->valuestring) who = fam->valuestring;
+          }
+        }
+        int year = 0;
+        cJSON* pub = cJSON_GetObjectItem(it, "published");
+        if (cJSON_IsObject(pub)) {
+          cJSON* dp = cJSON_GetObjectItem(pub, "date-parts");
+          if (cJSON_IsArray(dp)) {
+            cJSON* d0 = cJSON_GetArrayItem(dp, 0);
+            if (cJSON_IsArray(d0)) {
+              cJSON* y = cJSON_GetArrayItem(d0, 0);
+              if (cJSON_IsNumber(y)) year = y->valueint;
+            }
+          }
+        }
+        std::string abs;
+        cJSON* ab = cJSON_GetObjectItem(it, "abstract");
+        if (cJSON_IsString(ab) && ab->valuestring) {
+          // JATS XML 标签剥除（<jats:p>…</jats:p> 等只留正文）
+          std::string clean;
+          bool inTag = false;
+          for (const char* p = ab->valuestring; *p; p++) {
+            if (*p == '<') inTag = true;
+            else if (*p == '>') inTag = false;
+            else if (!inTag) clean += *p;
+          }
+          abs = sanitize_utf8(clean);
+        }
+        std::string doi;
+        cJSON* d = cJSON_GetObjectItem(it, "DOI");
+        if (cJSON_IsString(d) && d->valuestring) doi = d->valuestring;
+        n++;
+        out += "【论文" + std::to_string(n) + "】" + utf8_cut(sanitize_utf8(title), 120);
+        out += "（" + utf8_cut(sanitize_utf8(who), 20);
+        if (year) out += " " + std::to_string(year);
+        out += "）";
+        if (!abs.empty()) out += "\n摘要：" + utf8_cut(abs, 220);
+        if (!doi.empty()) out += "\nDOI:" + utf8_cut(doi, 60);
+        out += "\n";
+      }
+      cJSON_Delete(root);
+      if (out.empty()) lastError = "Crossref 无结果";
+    } else {
+      lastError = "Crossref JSON 解析失败";
+    }
+  } else {
+    lastError = "Crossref 连接失败";
+  }
+  free(body);
+  if (out.empty()) {
+    ESP_LOGW(TAG, "论文检索「%s」失败：%s", query.c_str(), lastError.c_str());
+    return "";
+  }
+  if ((int)out.size() > maxLen) out = utf8_cut(out, maxLen);
+  ESP_LOGI(TAG, "论文检索「%s」→ %uB", query.c_str(), (unsigned)out.size());
   return out;
 }
 
