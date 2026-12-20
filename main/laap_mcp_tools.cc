@@ -172,7 +172,9 @@ void laap_register_consciousness_tools() {
                 "example says '接受这个目标'). Use at most once per day, only when you notice "
                 "something genuinely worth pursuing; never propose duplicates of existing "
                 "goals. The result tells you whether it was queued, duplicated, or the "
-                "proposal list is full. Do not repeat the same proposal.",
+                "proposal list is full. Do not repeat the same proposal. You cannot delete "
+                "proposals yourself — tell the owner they can say 清空提案 / 删掉这个提案, or "
+                "use the panel, to reject them.",
                 PropertyList({Property("goal", kPropertyTypeString).SetMaxLength(60)}),
                 [](const PropertyList& properties) -> ReturnValue {
                     std::string g = properties["goal"].value<std::string>();

@@ -773,6 +773,19 @@ static bool is_goal_accept(const std::string& t) {
   return false;
 }
 
+// 主人拒绝/清理提案的口令：1=清空全部 2=删最新一条 0=无
+// （2026-12-20：此前提案没有删除入口，只能等 7 天过期——用户实测找不到处理方式）
+static int goal_reject_action(const std::string& t) {
+  static const char* kAll[] = {"清空提案", "删掉提案", "删了提案", "提案都删", "不要这些提案",
+                               "把提案都删", "提案全删", nullptr};
+  static const char* kLast[] = {"删掉这个提案", "不要这个提案", "删掉最新提案", nullptr};
+  for (int i = 0; kAll[i]; i++)
+    if (t.find(kAll[i]) != std::string::npos) return 1;
+  for (int i = 0; kLast[i]; i++)
+    if (t.find(kLast[i]) != std::string::npos) return 2;
+  return 0;
+}
+
 // ============================================================
 // C4 表达前自评（原版 v3.61 语义）："想一下该不该说"。
 // 抑制分 = C3 表达增益缺口 + 静音窗边缘项；≥0.75 撤回本次表达——
@@ -973,6 +986,23 @@ static void drain_notes() {
         if (mind.acceptLatestProposal(&ptext, (uint32_t)time(nullptr)))
           memory.logEvent("event", "【目标入板】主人同意，目标「" + utf8_cut(ptext, 40) +
                                        "」进入目标板。");
+      }
+      // 提案拒绝/清理（此前无入口，提案只能等 7 天过期）
+      switch (goal_reject_action(text)) {
+        case 1: {
+          int n = mind.clearProposals();
+          if (n) memory.logEvent("event", "【提案清空】主人清空了 " + std::to_string(n) +
+                                              " 条提案。");
+          break;
+        }
+        case 2: {
+          std::string pt;
+          if (mind.dropLatestProposal(&pt))
+            memory.logEvent("event", "【提案删除】主人不要「" + utf8_cut(pt, 40) + "」。");
+          break;
+        }
+        default:
+          break;
       }
       // 主人插话会吞掉魂会/心声的回复——取消工作链账，不按"空转"误惩罚
       // （审计 2026-11-13：否则主人一句"你在干嘛"就会给目标记一次莫须有的失败）

@@ -410,6 +410,27 @@ static esp_err_t h_skills_post(httpd_req_t* req) {
   return send_json(req, out);
 }
 
+// POST /api/proposals?clear=1：PC 侧清空目标提案区（主人拒绝提案的兜底通道——
+// 语音"清空提案"同效；2026-12-20 此前提案没有任何删除入口）
+static esp_err_t h_proposals_post(httpd_req_t* req) {
+  char q[64] = {0};
+  int cleared = -1;
+  if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
+    char v[8] = {0};
+    if (httpd_query_key_value(q, "clear", v, sizeof(v)) == ESP_OK) {
+      cleared = laap::mind.clearProposals();
+    } else if (httpd_query_key_value(q, "drop", v, sizeof(v)) == ESP_OK) {
+      std::string pt;
+      cleared = laap::mind.dropLatestProposal(&pt) ? 1 : 0;
+    }
+  }
+  if (cleared < 0) return send_json(req, "{\"error\":\"use ?clear=1 or ?drop=1\"}");
+  std::string out = "{\"ok\":true,\"removed\":" + std::to_string(cleared) +
+                    ",\"left\":\"" + laap::json_escape(laap::mind.proposalsLine()) + "\"}";
+  ESP_LOGI(TAG, "面板处理提案：removed=%d", cleared);
+  return send_json(req, out);
+}
+
 // ---------------- 启动（等 WiFi 拿到 IP 后开服） ----------------
 static void web_task(void*) {
   for (;;) {
@@ -438,6 +459,7 @@ static void web_task(void*) {
       {.uri = "/api/config", .method = HTTP_POST, .handler = h_cfg_post},
       {.uri = "/api/rules", .method = HTTP_POST, .handler = h_rules_post},
       {.uri = "/api/skills", .method = HTTP_POST, .handler = h_skills_post},
+      {.uri = "/api/proposals", .method = HTTP_POST, .handler = h_proposals_post},
   };
   for (auto& r : routes) httpd_register_uri_handler(s_server, &r);
   ESP_LOGI(TAG, "LAAP 面板就绪：http://%s:8080",

@@ -582,6 +582,23 @@ bool Cognition::acceptLatestProposal(std::string* out, uint32_t ts) {
   return true;
 }
 
+bool Cognition::dropLatestProposal(std::string* out) {
+  std::lock_guard<std::recursive_mutex> g(intentsMux_);
+  if (propN_ <= 0) return false;
+  if (out) *out = props_[propN_ - 1].text;
+  propN_--;
+  saveProposals();
+  return true;
+}
+
+int Cognition::clearProposals() {
+  std::lock_guard<std::recursive_mutex> g(intentsMux_);
+  int n = propN_;
+  propN_ = 0;
+  if (n) saveProposals();
+  return n;
+}
+
 int Cognition::dropStaleProposals(uint32_t nowTs) {
   std::lock_guard<std::recursive_mutex> g(intentsMux_);
   if (nowTs <= 1700000000) return 0;

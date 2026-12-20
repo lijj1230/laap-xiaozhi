@@ -126,6 +126,8 @@ public:
   std::string proposalAt(int i) const;
   std::string proposalsLine() const;              // 快照用（最多 3 条，短行）
   bool acceptLatestProposal(std::string* out = nullptr, uint32_t ts = 0);  // 主人确认入板
+  bool dropLatestProposal(std::string* out = nullptr);   // 主人拒绝最新一条
+  int clearProposals();                           // 主人清空提案区（返回清掉几条）
   int dropStaleProposals(uint32_t nowTs);         // 7 天未确认→丢弃，返回丢弃数
   int focusGoal() const;                   // 学习进度×停滞度综合最高者（魂会/表达优先级）
   int activeGoalAt(int slot, int maxSlots) const;  // 第 slot 个活跃目标的下标（-1=越界）
