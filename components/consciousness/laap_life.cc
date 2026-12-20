@@ -417,6 +417,10 @@ static bool knock_and_pend(const std::string& pending) {
   if (!inject_say(KNOCK)) return false;
   s_pendingSay = pending;
   s_pendingSayMs = (uint32_t)(esp_timer_get_time() / 1000LL);
+  // 心声留痕（2026-12-20）：pending 内容 15 分钟 TTL 后即消失，主人无处回看。
+  // 落一条事件记忆（面板"最近对话"可查它想说什么）——含表达/提醒/魂会/晨间整理，
+  // 原文截 140B 防灌水；这记录的是**内容**，与被过滤的"（心声）"门铃回声无关。
+  memory.logEvent("event", "【心声留痕】" + utf8_cut(pending, 140));
   return true;
 }
 

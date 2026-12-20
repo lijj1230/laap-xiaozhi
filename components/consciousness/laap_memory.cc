@@ -260,6 +260,7 @@ static uint8_t importance_of(const char* role, const std::string& text) {
            text.find("【看见】") != std::string::npos) imp = 4;
   else if (text.find("【主人要我记住】") != std::string::npos ||
            text.find("【内省】") != std::string::npos ||
+           text.find("【心声留痕】") != std::string::npos ||
            text.find("【教训转正】") != std::string::npos) imp = 3;
   return imp;
 }
