@@ -84,7 +84,7 @@ pre{white-space:pre-wrap;word-break:break-all;font-size:12.5px;line-height:1.5;m
 <div id="props" style="font-size:13px;line-height:1.6;margin-top:6px"></div>
 <div class="actions"><button onclick="acceptProp()">接受最新提案</button><button class="ghost" onclick="dropProp()">删最新提案</button><button class="ghost" onclick="clearProps()">清空全部提案</button><span id="propmsg" class="ok"></span></div></section>
 <section class="card wide"><h2>最近记忆（对话 / 事件 / 看见）</h2><pre id="chat"></pre></section>
-<section class="card wide"><h2>技能 · 规则 · 目标</h2><pre id="prompt"></pre></section>
+<section class="card wide"><h2>技能 · 规则</h2><pre id="prompt"></pre></section>
 </div></div>
 <script>
 const $=id=>document.getElementById(id);
@@ -293,15 +293,14 @@ static esp_err_t h_papersearch(httpd_req_t* req) {
 }
 
 static esp_err_t h_prompt(httpd_req_t* req) {
+  // 只返回技能+规则（2026-12-20：目标此前在这里出现两次——intentsLine +
+  // goalContext——与"目标板与提案"卡片重复。目标统一由 /api/status 的
+  // goal_board 提供，面板目标板卡片渲染）
   std::string out;
   std::string sk = laap::skills.promptLine();
   if (!sk.empty()) out += sk;
   std::string rl = laap::rules.promptLine();
   if (!rl.empty()) out += (out.empty() ? "" : "\n") + rl;
-  std::string it = laap::mind.intentsLine();
-  if (!it.empty()) out += (out.empty() ? "" : "\n") + it;
-  std::string gb = laap::mind.goalContext();   // 目标板全量（P0：状态/进展/下一步）
-  if (!gb.empty()) out += (out.empty() ? "" : "\n") + gb;
   return send_json(req, json_str_field(out));
 }
 
