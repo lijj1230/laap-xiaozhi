@@ -79,14 +79,45 @@ std::unique_ptr<Http> Ota::SetupHttp() {
 // 静态版本源（LAAP 远程升级，2026-12-21）：官方端点是 POST+设备信息协议，静态托管
 // （Gitee raw 等）接不了——GET 拉版本描述 json，响应格式与官方 firmware 段一致：
 // {"firmware":{"version":"x.y.z","url":"https://.../xiaozhi_x.y.z.bin"}}
+// 手动跟随 3xx 重定向（最多 3 跳）：esp-ml307 自研 HTTP 栈不自动跟随，而 Gitee
+// raw 直链是 302→签名 CDN（raw.giteeusercontent.com）。Location 相对路径按当前
+// URL 的 origin 补全；url 参数被更新为最终地址（静态版本源 + bin 下载共用，2026-12-21）
+static NetworkResult<> FollowRedirects(Http* http, const std::string& method,
+                                       std::string& url) {
+    for (int hop = 0; hop < 3; hop++) {
+        auto sc = http->GetStatusCode();
+        if (!sc) return std::unexpected(sc.error());
+        if (*sc < 300 || *sc >= 400) return {};
+        std::string loc = http->GetResponseHeader("Location");
+        if (loc.empty()) {
+            ESP_LOGW(TAG, "HTTP %d 但无 Location 头，按最终响应处理", *sc);
+            return {};
+        }
+        if (loc.rfind("http", 0) != 0) {   // 相对路径：按 origin 补全
+            size_t sp = url.find("//");
+            if (sp == std::string::npos)
+                return std::unexpected(NetworkError::InvalidArgument());
+            std::string origin = url.substr(0, url.find('/', sp + 2));
+            loc = (loc[0] == '/') ? origin + loc : origin + "/" + loc;
+        }
+        ESP_LOGI(TAG, "HTTP %d → %s", *sc, loc.c_str());
+        url = loc;
+        http->Close();
+        if (auto opened = http->Open(method, url); !opened) return opened;
+    }
+    return {};   // 跟满 3 跳：按最终响应处理（状态码由调用方判）
+}
+
 NetworkResult<> Ota::CheckVersionStatic() {
     current_version_ = esp_app_get_description()->version;
     ESP_LOGI(TAG, "Current version: %s（静态版本源）", current_version_.c_str());
 
     auto http = SetupHttp();
-    if (auto opened = http->Open("GET", GetCheckVersionUrl()); !opened) {
+    std::string url = GetCheckVersionUrl();
+    if (auto opened = http->Open("GET", url); !opened) {
         return opened;
     }
+    if (auto r = FollowRedirects(http.get(), "GET", url); !r) return r;
     auto status_code = http->GetStatusCode();
     if (!status_code) return std::unexpected(status_code.error());
     if (*status_code != 200) {
@@ -339,8 +370,14 @@ bool Ota::Upgrade(const std::string& firmware_url, std::function<void(int progre
 
     auto network = Board::GetInstance().GetNetwork();
     auto http = network->CreateHttp(0);
-    if (auto opened = http->Open("GET", firmware_url); !opened) {
+    std::string url = firmware_url;
+    if (auto opened = http->Open("GET", url); !opened) {
         ESP_LOGE(TAG, "Failed to open HTTP connection: %s", opened.error().ToString().c_str());
+        return false;
+    }
+    // Gitee raw 等静态源 302→签名 CDN：手动跟随（自研 HTTP 栈不自动跟，2026-12-21）
+    if (auto r = FollowRedirects(http.get(), "GET", url); !r) {
+        ESP_LOGE(TAG, "Failed to follow redirect: %s", r.error().ToString().c_str());
         return false;
     }
 
