@@ -1,7 +1,9 @@
 // ============================================================
-// LAAP 局域网 Web 面板（main 侧粘合层，与 laap_mcp_tools 同定位）
-//   http://<设备IP>:8080 —— 状态 / 需求 / 实时内存 / NVS 节奏配置 /
-//   记忆搜索 / 设备联网搜索 / 最近记忆 / 技能·规则·目标
+// LAAP 局域网 Web 面板「灵台」（main 侧粘合层，与 laap_mcp_tools 同定位）
+//   http://<设备IP>:8080 —— 名取庄子《庚桑楚》"心也者，灵台也"：
+//   观心之台，看这个数字生命的此刻/需求/自我/节律/记忆/目标
+//   状态 / 需求 / 实时内存 / NVS 节奏配置 / 记忆搜索 / 设备联网搜索 /
+//   最近记忆 / 技能·规则·目标 / 快照恢复 / 本地 OTA
 // 端口 8080：配网模式（WifiConfigurationAp）独占 80，避开冲突
 // 线程契约：全部走 laap_life/记忆的只读快照或既有 MCP 同款接口；
 //   配置写与 consciousness.tune 同路径（cfg + NVS，字段级原子读）
@@ -36,146 +38,392 @@ static httpd_handle_t s_server = nullptr;
 // ---------------- 页面（纯内联，无外网依赖） ----------------
 static const char* PAGE_HTML = R"HTML(<!doctype html><html lang="zh"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Aris · 状态面板</title><style>
-:root{--bg:#0f1115;--card:#181b21;--line:#262a33;--fg:#e8eaf0;--dim:#8b93a3;--accent:#6b9dff;--ok:#5fd08a;--warn:#f0b34e}
+<title>灵台 · 观心之台</title><style>
+:root{
+ --bg:#141519;--card:#1e2128;--card2:#242833;
+ --line:rgba(232,228,218,.09);--line2:rgba(232,228,218,.16);
+ --fg:#e6e3db;--dim:#98958c;--faint:#716e66;
+ --sage:#96b0a1;--mist:#8ba4bd;--rose:#c09d99;--gold:#c8b28b;--lilac:#a89fc7;
+ --serif:Georgia,"Times New Roman","Songti SC","STSong","SimSun",serif;
+}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.55 system-ui,-apple-system,"PingFang SC",sans-serif}
-.wrap{max-width:960px;margin:0 auto;padding:20px 16px 44px}
-header{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;margin:4px 0 16px}
-h1{font-size:22px;margin:0;font-weight:600}
-.sub{color:var(--dim);font-size:13px}
-.grid{display:grid;grid-template-columns:1fr;gap:12px}
-@media(min-width:780px){.grid{grid-template-columns:1fr 1fr}.card.wide{grid-column:1/-1}}
-.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px 16px}
-h2{font-size:12.5px;margin:0 0 10px;color:var(--dim);font-weight:600;letter-spacing:1px}
-.pills{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px}
-.pill{background:#222733;border:1px solid var(--line);border-radius:999px;padding:2px 10px;font-size:12.5px}
-.pill b{color:var(--accent);font-weight:600;font-variant-numeric:tabular-nums}
-.row{display:flex;justify-content:space-between;gap:10px;padding:5px 0;border-bottom:1px solid var(--line);font-size:13.5px}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;color:var(--fg);background:radial-gradient(1100px 640px at 72% -8%,#1e212a 0%,#141519 58%) fixed;
+ font:14px/1.6 system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif}
+.wrap{max-width:1060px;margin:0 auto;padding:34px 20px 64px}
+::selection{background:rgba(139,164,189,.28)}
+::-webkit-scrollbar{width:8px;height:8px}
+::-webkit-scrollbar-thumb{background:#2e313a;border-radius:4px}
+::-webkit-scrollbar-track{background:transparent}
+
+header{display:flex;align-items:flex-end;justify-content:space-between;gap:14px;flex-wrap:wrap;margin-bottom:28px}
+.brand .en{font-size:10px;letter-spacing:.46em;color:var(--faint);text-transform:uppercase;margin-bottom:8px}
+.brand h1{font:600 30px/1.15 var(--serif);margin:0;letter-spacing:.34em;color:var(--fg)}
+.brand .zh-sub{font-size:12px;color:var(--dim);margin-top:7px;letter-spacing:.14em}
+.conn{text-align:right;font-size:12.5px;color:var(--dim);line-height:1.9;padding-bottom:3px}
+.conn b{color:var(--fg);font-weight:500;font-variant-numeric:tabular-nums}
+.lamp{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:8px;vertical-align:1px;background:#565349;animation:breathe 2.6s ease-in-out infinite}
+@keyframes breathe{0%,100%{opacity:.3}50%{opacity:1}}
+
+.grid{display:grid;grid-template-columns:1fr;gap:14px}
+@media(min-width:900px){.grid{grid-template-columns:1fr 1fr}.wide{grid-column:1/-1}}
+.card{background:linear-gradient(180deg,var(--card2),var(--card));border:1px solid var(--line);border-radius:16px;
+ padding:18px 20px 16px;animation:rise .4s ease both}
+.card:hover{border-color:var(--line2)}
+@keyframes rise{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+h2{display:flex;align-items:baseline;gap:10px;margin:0 0 14px;font-size:13px;font-weight:600;color:var(--dim);letter-spacing:.2em}
+h2 .h-en{font-size:9.5px;letter-spacing:.3em;color:var(--faint);font-weight:500;text-transform:uppercase}
+
+.hero{display:flex;gap:26px;align-items:stretch}
+.hero-l{flex:0 0 200px;border-right:1px solid var(--line);padding-right:24px;display:flex;flex-direction:column;justify-content:center}
+.hero-mood{display:flex;align-items:center;gap:13px}
+.mdot{width:11px;height:11px;border-radius:50%;background:var(--sage);flex:none;box-shadow:0 0 10px rgba(150,176,161,.35)}
+.huge{font:600 36px/1.25 var(--serif);letter-spacing:.12em}
+.hero-goal{font-size:12.5px;color:var(--dim);margin-top:12px;line-height:1.75}
+.hero-goal b{color:var(--fg);font-weight:500}
+.hero-r{flex:1;min-width:0}
+@media(max-width:660px){.hero{flex-direction:column;gap:14px}.hero-l{flex:none;border-right:0;border-bottom:1px solid var(--line);padding:0 0 14px}}
+
+.pills{display:flex;flex-wrap:wrap;gap:7px;margin-bottom:12px}
+.pill{background:rgba(232,228,218,.04);border:1px solid var(--line);border-radius:9px;padding:3px 11px;font-size:12.5px;color:var(--faint)}
+.pill b{color:var(--fg);font-weight:600;font-variant-numeric:tabular-nums;margin-left:5px}
+
+.row{display:flex;justify-content:space-between;gap:12px;padding:6px 0;border-bottom:1px dashed rgba(232,228,218,.055);font-size:13px}
 .row:last-child{border:none}
-.row .k{color:var(--dim);white-space:nowrap}
-.row .v{text-align:right;font-variant-numeric:tabular-nums;word-break:break-all}
-.row.blk{display:block}.row.blk .v{text-align:left;line-height:1.5;margin-top:2px}
-.meter{display:grid;grid-template-columns:60px 1fr 52px;align-items:center;gap:8px;padding:4px 0;font-size:13px}
-.meter .l{color:var(--dim)}
-.meter .n{text-align:right;font-variant-numeric:tabular-nums;color:#c9cfda}
-.bar{background:#222733;border-radius:6px;height:9px;overflow:hidden}
-.bar>i{display:block;height:100%;border-radius:6px}
-.actions{display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap}
-button{background:var(--accent);border:0;color:#0b0d11;font-weight:600;border-radius:9px;padding:8px 14px;font-size:13.5px;cursor:pointer}
-button.ghost{background:transparent;border:1px solid var(--line);color:var(--fg)}
-input{background:#12141a;border:1px solid var(--line);color:var(--fg);border-radius:9px;padding:8px 11px;font-size:13.5px;min-width:0}
-.cfg{display:grid;grid-template-columns:1fr 1fr;gap:8px 16px}
-.cfg label{display:flex;justify-content:space-between;align-items:center;gap:8px;color:var(--dim);font-size:13px}
-.cfg input{width:76px;text-align:right}
-pre{white-space:pre-wrap;word-break:break-all;font-size:12.5px;line-height:1.5;max-height:300px;overflow:auto;margin:8px 0 0;color:#c9cfda}
-.ok{color:var(--ok);font-size:13px}
+.row .k{color:var(--faint);white-space:nowrap;letter-spacing:.05em}
+.row .v{text-align:right;font-variant-numeric:tabular-nums;word-break:break-all;color:#cfccc3}
+.row.blk{display:block}.row.blk .v{text-align:left;margin-top:3px;line-height:1.7}
+
+.meter{display:grid;grid-template-columns:82px 1fr 56px;align-items:center;gap:11px;padding:5px 0;font-size:12.5px}
+.meter .l{color:var(--dim);letter-spacing:.04em}
+.meter .l small{display:block;font-size:8.5px;letter-spacing:.2em;color:var(--faint)}
+.meter .n{text-align:right;font-variant-numeric:tabular-nums;color:#c6c3ba}
+.bar{background:rgba(232,228,218,.06);border-radius:4px;height:5px;overflow:hidden}
+.bar>i{display:block;height:100%;border-radius:4px;transition:width .6s ease}
+
+.self-head{display:flex;gap:30px;margin-bottom:14px;flex-wrap:wrap}
+.self-stat .n{font:600 23px/1.3 var(--serif);color:var(--fg);font-variant-numeric:tabular-nums;letter-spacing:.04em}
+.self-stat .t{font-size:9.5px;color:var(--faint);letter-spacing:.24em;margin-top:3px;text-transform:uppercase}
+
+.actions{display:flex;gap:8px;align-items:center;margin-top:12px;flex-wrap:wrap}
+button{background:var(--mist);border:0;color:#15171c;font-weight:600;border-radius:10px;padding:8px 16px;font-size:13px;cursor:pointer;letter-spacing:.06em;transition:filter .15s}
+button:hover{filter:brightness(1.15)}
+button.ghost{background:transparent;border:1px solid var(--line2);color:var(--fg)}
+button.ghost:hover{border-color:rgba(232,228,218,.32);filter:none}
+button.mini{padding:5px 11px;font-size:12px;border-radius:8px}
+input,textarea{background:rgba(10,11,14,.55);border:1px solid var(--line);color:var(--fg);border-radius:10px;padding:8px 12px;font-size:13px;min-width:0;font-family:inherit}
+input:focus,textarea:focus{outline:none;border-color:rgba(139,164,189,.5)}
+textarea{width:100%;resize:vertical;line-height:1.65}
+.cfg{display:grid;grid-template-columns:1fr 1fr;gap:9px 18px}
+.cfg label{display:flex;justify-content:space-between;align-items:center;gap:8px;color:var(--dim);font-size:12.5px}
+.cfg input{width:78px;text-align:right;font-variant-numeric:tabular-nums}
+pre{white-space:pre-wrap;word-break:break-all;font:12.5px/1.7 ui-monospace,Consolas,"Courier New",monospace;max-height:320px;overflow:auto;margin:8px 0 0;color:#c3c0b7}
+details{margin-top:13px;border-top:1px dashed rgba(232,228,218,.08);padding-top:11px}
+summary{cursor:pointer;font-size:12.5px;color:var(--dim);letter-spacing:.06em}
+summary:hover{color:var(--fg)}
+.hint{font-size:11.5px;color:var(--faint);line-height:1.75}
+.ok{color:var(--sage);font-size:12.5px}
+.props{margin-top:10px;padding:10px 15px;border-left:2px solid var(--gold);background:rgba(200,178,139,.05);border-radius:0 10px 10px 0;font-size:13px;line-height:1.7}
+.props.dim{border-left-color:var(--line2);background:none;color:var(--faint)}
 </style></head><body><div class="wrap">
-<header><h1>✨ Aris</h1><div class="sub" id="sub"></div></header>
+<header>
+ <div class="brand"><div class="en">LingTai · Inner Observatory</div><h1>灵台</h1>
+ <div class="zh-sub">观心之台 —— 小智内在状态一览</div></div>
+ <div class="conn"><span class="lamp" id="lamp"></span><b id="c_ip">—</b><br><span id="c_meta"></span></div>
+</header>
 <div class="grid">
-<section class="card"><h2>状态</h2><div class="pills" id="pills"></div><div id="status"></div></section>
-<section class="card"><h2>需求</h2><div id="needs"></div>
-<div id="phys" style="margin-top:8px"></div></section>
-<section class="card"><h2>实时内存</h2><div id="heap"></div></section>
-<section class="card"><h2>配置（NVS · 与语音调参同源）</h2><div class="cfg" id="cfg"></div>
-<div class="actions"><button onclick="saveCfg()">保存</button><span id="cfgmsg" class="ok"></span></div></section>
-<section class="card wide"><h2>搜索</h2>
-<div class="actions"><input id="q" placeholder="关键词…" style="flex:1"><button onclick="doSearch()">搜记忆</button><button class="ghost" onclick="doWebSearch()">搜网络（设备）</button><button class="ghost" onclick="doPaperSearch()">搜论文（设备）</button></div>
-<pre id="mres"></pre></section>
-<section class="card wide"><h2>目标板与提案</h2>
-<div id="board" style="font-size:13px;line-height:1.6;color:#c9cfda;white-space:pre-wrap"></div>
-<div id="props" style="font-size:13px;line-height:1.6;margin-top:6px"></div>
-<div class="actions"><button onclick="acceptProp()">接受最新提案</button><button class="ghost" onclick="dropProp()">删最新提案</button><button class="ghost" onclick="clearProps()">清空全部提案</button><span id="propmsg" class="ok"></span></div></section>
-<section class="card wide"><h2>最近记忆（对话 / 事件 / 看见）</h2><pre id="chat"></pre></section>
-<section class="card wide"><h2>技能 · 规则</h2><pre id="prompt"></pre></section>
-<section class="card wide"><h2>固件更新（本地上传，无需电脑）</h2>
-<div class="actions"><input id="fwfile" type="file" accept=".bin" style="flex:1"><button onclick="upOta()">上传并刷写</button><span id="otamsg" class="ok"></span></div>
-<div style="font-size:12px;color:#8b93a3;margin-top:4px">选 .bin → 流式写入备用分区 → 镜像校验通过才切分区并重启；失败不影响当前固件</div>
-</section>
+
+<section class="card wide"><h2><span class="h-en">Present</span>此刻</h2>
+ <div class="hero">
+  <div class="hero-l"><div class="hero-mood"><span class="mdot" id="m_dot"></span><span class="huge" id="m_huge">—</span></div>
+  <div class="hero-goal">起念 · <b id="m_goal">—</b></div></div>
+  <div class="hero-r"><div class="pills" id="pills"></div><div id="status"></div></div>
+ </div></section>
+
+<section class="card"><h2><span class="h-en">Drives</span>需求</h2><div id="needs"></div></section>
+<section class="card"><h2><span class="h-en">Self Model</span>自我模型</h2><div id="self"></div></section>
+<section class="card"><h2><span class="h-en">Wellbeing</span>福利五维</h2><div id="welfare"></div></section>
+<section class="card"><h2><span class="h-en">System</span>系统内存</h2><div id="heap"></div></section>
+<section class="card"><h2><span class="h-en">Tempo</span>节律与内务</h2><div id="rhythm"></div></section>
+<section class="card"><h2><span class="h-en">Tuning</span>节奏配置（NVS · 与语音调参同源）</h2>
+ <div class="cfg" id="cfg"></div>
+ <div class="actions"><button onclick="saveCfg()">保存</button><span id="cfgmsg" class="ok"></span></div></section>
+
+<section class="card wide"><h2><span class="h-en">Probe</span>探查</h2>
+ <div class="actions" style="margin-top:0"><input id="q" placeholder="关键词…" style="flex:1;min-width:180px"><button onclick="doSearch()">搜记忆</button><button class="ghost" onclick="doWebSearch()">搜网络（设备）</button><button class="ghost" onclick="doPaperSearch()">搜论文（设备）</button></div>
+ <pre id="mres"></pre></section>
+
+<section class="card wide"><h2><span class="h-en">Aspiration</span>目标板与提案</h2>
+ <pre id="board" style="max-height:none;font-family:inherit;font-size:13px;color:#cfccc3"></pre>
+ <div id="props"></div>
+ <div class="actions"><button onclick="acceptProp()">接受最新提案</button><button class="ghost" onclick="dropProp()">删最新提案</button><button class="ghost" onclick="clearProps()">清空全部提案</button><span id="propmsg" class="ok"></span></div></section>
+
+<section class="card wide"><h2><span class="h-en">Episodes</span>记忆星图（对话 / 事件 / 看见）</h2>
+ <div class="actions" style="margin-top:0"><button class="ghost mini" id="vbtn" onclick="toggleView()">列表</button><button class="ghost mini" onclick="loadChat()">刷新</button><span class="hint" id="gstat"></span></div>
+ <div id="gwrap" style="display:block;position:relative">
+  <canvas id="net" style="width:100%;height:420px;display:block;cursor:grab;touch-action:none"></canvas>
+  <div class="hint" style="position:absolute;left:12px;bottom:10px;pointer-events:none">拖拽旋转 · 滚轮缩放 · 点节点看原文</div>
+ </div>
+ <div id="gsel" style="display:none;margin-top:10px;padding:10px 14px;border-left:2px solid var(--mist);background:rgba(139,164,189,.06);border-radius:0 10px 10px 0;font-size:13px;line-height:1.75"></div>
+ <pre id="chat" style="display:none"></pre></section>
+
+<section class="card wide"><h2><span class="h-en">Lore</span>技能 · 规则</h2>
+ <div class="actions" style="margin-top:0"><button class="ghost mini" onclick="loadPrompt()">刷新</button></div>
+ <pre id="prompt" style="max-height:200px"></pre>
+ <details><summary>直写规则 / 技能（语音训练被截断时的兜底通道）</summary>
+  <div style="margin-top:10px;display:grid;gap:12px">
+   <div><div class="hint" style="margin-bottom:5px">规则（一行一条，相似行就地更新，满 6 条替换最相近一条）</div>
+   <textarea id="rtext" rows="3"></textarea>
+   <div class="actions" style="margin-top:6px"><button class="mini" onclick="postRules()">写入规则</button><span id="rmsg" class="ok"></span></div></div>
+   <div><div class="hint" style="margin-bottom:5px">技能（一行一条「触发词|指令」，触发词 2~10 字、指令 ≤30 字）</div>
+   <textarea id="stext" rows="3"></textarea>
+   <div class="actions" style="margin-top:6px"><button class="mini" onclick="postSkills()">教授技能</button><span id="smsg" class="ok"></span></div></div>
+  </div></details></section>
+
+<section class="card"><h2><span class="h-en">Firmware</span>固件更新</h2>
+ <div class="actions" style="margin-top:0"><input id="fwfile" type="file" accept=".bin" style="flex:1"><button onclick="upOta()">上传并刷写</button></div>
+ <div id="otamsg" class="ok" style="margin-top:8px"></div>
+ <div class="hint" style="margin-top:6px">选 .bin → 流式写入备用分区 → 镜像校验通过才切分区并重启；失败不影响当前固件。手机浏览器即可完成，无需电脑。</div></section>
+
+<section class="card"><h2><span class="h-en">Snapshots</span>自我快照</h2>
+ <pre id="snaps" style="max-height:200px"></pre>
+ <div class="actions"><input id="snapidx" type="number" placeholder="序号" style="width:88px"><button class="ghost mini" onclick="restoreSnap()">恢复</button><button class="ghost mini" onclick="loadSnaps()">刷新</button><span id="snapmsg" class="ok"></span></div>
+ <div class="hint" style="margin-top:8px">全局序号 = 文件序×3 + 版本-1；恢复前当前状态自动备份到 .pre，建议恢复后重启设备</div></section>
+
 </div></div>
 <script>
 const $=id=>document.getElementById(id);
 const esc=t=>String(t??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-const MOOD={happy:'😊 开心',curious:'🤔 好奇',calm:'😌 平静',excited:'✨ 兴奋',lonely:'😔 孤独',anxious:'😟 焦虑',tired:'😪 疲惫'};
+const fmt=(v,d)=>(v==null||isNaN(+v))?'—':(+v).toFixed(d==null?0:d);
+const DEV={idle:'待机',listening:'聆听',speaking:'说话',connecting:'连接中',activating:'激活中',starting:'启动中',upgrading:'升级中',notifying:'提醒',unknown:'—'};
+const DEVC={idle:'#96b0a1',listening:'#8ba4bd',speaking:'#c8b28b',connecting:'#a89fc7',activating:'#a89fc7',starting:'#a89fc7',upgrading:'#c8b28b',notifying:'#c09d99',unknown:'#565349'};
+const MOODC={'开心':'#c8b28b','好奇':'#a89fc7','兴奋':'#c09d99','孤独':'#8ba4bd','不安':'#c09d99','疲惫':'#8f8c84','平静':'#96b0a1'};
+const NC={energy:['能量','ENERGY','#c8b28b'],curiosity:['好奇','CURIOSITY','#a89fc7'],social:['社交','SOCIAL','#c09d99'],security:['安全','SAFETY','#8ba4bd'],expression:['表达','EXPRESS','#96b0a1']};
+const WC={phenomenal:['现象','PHENOM','#a89fc7'],affective:['情感','AFFECT','#c09d99'],metacognitive:['元认知','METACOG','#8ba4bd'],narrative:['叙事','NARRATIVE','#c8b28b'],agency:['能动','AGENCY','#96b0a1']};
 async function j(u,o){const r=await fetch(u,o);return await r.text()}
-async function upOta(){
-  const f=$('fwfile').files[0];
-  if(!f){$('otamsg').textContent='先选 .bin 文件';return}
-  if(!confirm('刷写 '+f.name+'（'+(f.size/1048576).toFixed(2)+'MB）？校验通过后设备自动重启'))return;
-  $('otamsg').textContent='上传烧写中…（约半分钟，勿断开 WiFi）';
-  try{
-    const r=await fetch('/api/ota?size='+f.size,{method:'POST',body:f});
-    $('otamsg').textContent=await r.text();
-  }catch(e){$('otamsg').textContent='失败：'+e}
-}
-function row(k,v){const lv=esc(v);return lv.length>14
+function pill(k,v){return '<span class="pill">'+esc(k)+'<b>'+esc(v)+'</b></span>'}
+function row(k,v,blk){const lv=esc(v);return (blk||lv.length>16)
  ?'<div class="row blk"><span class="k">'+esc(k)+'</span><span class="v">'+lv+'</span></div>'
  :'<div class="row"><span class="k">'+esc(k)+'</span><span class="v">'+lv+'</span></div>'}
-function meter(l,p,n,c){return '<div class="meter"><span class="l">'+l+'</span><div class="bar"><i style="width:'+Math.max(0,Math.min(100,p))+'%;background:'+(c||'var(--accent)')+'"></i></div><span class="n">'+n+'</span></div>'}
-function renderStatus(s){try{s=JSON.parse(s)}catch(e){$('status').textContent=s;return}
- $('sub').textContent=(s.ip||'')+' · 设备 '+(s.time=='known'?(s.hour+' 时'):'时间未同步')+' · 已运行 '+s.uptime_h+' h';
- $('pills').innerHTML='<span class="pill">'+esc(MOOD[s.mood]||s.mood||'—')+'</span>'
-  +'<span class="pill">目标 <b>'+esc(s.goal||'—')+'</b></span>'
-  +'<span class="pill">信任 <b>'+s.trust+'</b></span>'
-  +'<span class="pill">世代 <b>G'+s.generation+'</b></span>'
-  +'<span class="pill">记忆 <b>'+s.memory_count+'</b> 条</span>'
-  +'<span class="pill">独处 <b>'+s.alone_min+'</b> m</span>';
+function meter(l,en,p,n,c){return '<div class="meter"><span class="l">'+l+(en?'<small>'+en+'</small>':'')+'</span><div class="bar"><i style="width:'+Math.max(0,Math.min(100,p))+'%;background:linear-gradient(90deg,'+c+'55,'+c+')"></i></div><span class="n">'+n+'</span></div>'}
+async function upOta(){
+ const f=$('fwfile').files[0];
+ if(!f){$('otamsg').textContent='先选 .bin 文件';return}
+ if(!confirm('刷写 '+f.name+'（'+(f.size/1048576).toFixed(2)+'MB）？校验通过后设备自动重启'))return;
+ $('otamsg').textContent='上传烧写中…（约半分钟，勿断开 WiFi）';
+ try{const r=await fetch('/api/ota?size='+f.size,{method:'POST',body:f});$('otamsg').textContent=await r.text()}
+ catch(e){$('otamsg').textContent='失败：'+e}
+}
+function renderStatus(s){
+ $('c_ip').textContent=s.ip||'—';
+ $('c_meta').textContent=(DEV[s.device_state]||s.device_state||'')+' · '+(s.time=='known'?s.hour+' 时':'时间未同步')+' · 已运行 '+fmt(s.uptime_h,1)+' h';
+ const lc=DEVC[s.device_state]||'#565349';
+ $('lamp').style.background=lc;$('lamp').style.boxShadow='0 0 9px '+lc+'66';
+ $('m_huge').textContent=s.mood||'—';
+ $('m_dot').style.background=MOODC[s.mood]||'#96b0a1';
+ $('m_dot').style.boxShadow='0 0 10px '+(MOODC[s.mood]||'#96b0a1')+'55';
+ $('m_goal').textContent=s.goal||'—';
+ $('pills').innerHTML=pill('预期',s.expect||'—')+pill('信任',fmt(s.trust,2))+pill('世代','G'+(s.generation??'—'))
+  +pill('记忆',(s.memory_count??'—')+' 条')+pill('独处',fmt(s.alone_min)+' 分')+pill('对话',(s.chats??'—')+' 次')+pill('心跳',(s.cycles??'—')+' 拍');
  let h='';
+ if(s.last_seen)h+=row('最近看见',s.last_seen+(s.last_seen_min!=null?'（'+fmt(s.last_seen_min)+' 分钟前）':''));
+ if(s.cloud_emotion)h+=row('云端情绪',s.cloud_emotion);
+ if(s.expect_last)h+=row('最近落空',s.expect_last);
  h+=row('体温',s.body_temp?s.body_temp+' °C':'—（传感器不可用）');
- h+=row('运动 / 紧张',s.motion+' / '+s.body_strain);
- h+=row('信号',s.wifi_rssi+' dBm');
- if(s.last_seen)h+=row('最近看见',s.last_seen+(s.last_seen_min!=null?'（'+s.last_seen_min+' 分钟前）':''));
- if(s.cloud_emotion)h+=row('云情绪',s.cloud_emotion);
- if(s.broadcast)h+=row('此刻注意',s.broadcast);
- if(s.pending_say)h+=row('待说心声',s.pending_say);
- if(s.rhythm)h+=row('节奏',s.rhythm);
+ h+=row('运动 / 紧张',fmt(s.motion,2)+' / '+fmt(s.body_strain,2));
+ h+=row('信号',(s.wifi_rssi??'—')+' dBm');
+ if(s.broadcast)h+=row('此刻注意',s.broadcast,true);
+ if(s.pending_say)h+=row('待说心声',s.pending_say,true);
  $('status').innerHTML=h;
- // 目标板与提案（2026-12-20：此前只存在于 /api/status 原始 JSON，面板不可见）
+ const n=s.needs||{};let hb='';
+ for(const k of['energy','curiosity','social','security','expression']){const c=NC[k],p=Math.round((n[k]||0)*100);hb+=meter(c[0],c[1],p,p+'%',c[2])}
+ $('needs').innerHTML=hb;
+ const sm=s.self_model||{};
+ $('self').innerHTML='<div class="self-head">'
+  +'<div class="self-stat"><div class="n">'+esc(sm.identity||'—')+'</div><div class="t">Identity</div></div>'
+  +'<div class="self-stat"><div class="n">G'+(sm.generation??'—')+'</div><div class="t">Generation</div></div>'
+  +'<div class="self-stat"><div class="n">'+(sm.boots??'—')+'</div><div class="t">Boots</div></div></div>'
+  +meter('连续性','CONTINUITY',(sm.continuity??0)*100,fmt(sm.continuity,2),'#8ba4bd')
+  +row('当前焦点',sm.focus||'—')
+  +'<div class="hint" style="margin-top:9px">能力 · '+esc(sm.capabilities||'—')+'<br>边界 · '+esc(sm.limits||'—')+'</div>';
+ const w=s.welfare||{};let wb='';
+ for(const k of['phenomenal','affective','metacognitive','narrative','agency']){const c=WC[k];wb+=meter(c[0],c[1],(w[k]||0)*100,fmt(w[k],2),c[2])}
+ $('welfare').innerHTML=wb+'<div class="hint" style="margin-top:7px">功能性代理指标（0~1），描述行为面而非感受主张</div>';
+ let rh='';
+ rh+=row('表达节奏',s.rhythm||'—',true);
+ rh+=row('主人节律',s.owner_rhythm||'—',true);
+ rh+=row('点火',s.ignition||'—',true);
+ if(s.tick)rh+=row('心跳相位',s.tick.epoch+' 拍 · 占空 '+s.tick.duty_pct+'% · 单拍 '+s.tick.work_ms+' ms');
+ rh+=row('容量档位',s.capacity||'—');
+ rh+=row('元认知',s.metacog||'—',true);
+ rh+=row('机体',s.organism||'—',true);
+ if(s.soul_council)rh+=row('魂议会',s.soul_council,true);
+ if(s.lessons)rh+=row('教训',s.lessons,true);
+ $('rhythm').innerHTML=rh;
  $('board').textContent=s.goal_board||'（目标板为空）';
  $('props').innerHTML=s.goal_proposals
-  ?'<span style="color:var(--accent)">待确认提案：</span>'+esc(s.goal_proposals)
-  :'<span style="color:var(--dim)">（没有待确认的提案）</span>';
- const n=s.needs||{};
- const cols={energy:'#f0b34e',curiosity:'#b58cff',social:'#ff8fb1',security:'#6b9dff',expression:'#5fd08a'};
- const labs={energy:'能量',curiosity:'好奇',social:'社交',security:'安全',expression:'表达'};
- let hb='';for(const k of['energy','curiosity','social','security','expression']){const p=Math.round((n[k]||0)*100);hb+=meter(labs[k],p,p+'%',cols[k])}
- $('needs').innerHTML=hb}
-async function loadStatus(){renderStatus(await j('/api/status'))}
+  ?'<div class="props">待确认提案 · '+esc(s.goal_proposals)+'</div>'
+  :'<div class="props dim">（没有待确认的提案）</div>';
+}
 function renderHeap(s){
- const fi=s.heap_int_kb, lg=s.heap_int_largest_kb, mn=s.heap_int_min_kb, ps=s.psram_free_kb, tot=s.free_heap_kb;
+ const fi=s.heap_int_kb,lg=s.heap_int_largest_kb,mn=s.heap_int_min_kb,ps=s.psram_free_kb,tot=s.free_heap_kb;
  let h='';
- h+=meter('内部空闲',fi/200*100,fi+' KB',fi<40?'var(--warn)':'var(--ok)');
- h+=meter('最大连续',lg/200*100,lg+' KB',lg<25?'var(--warn)':'var(--accent)');
- h+=meter('历史最低',mn/200*100,mn+' KB','var(--dim)');
- h+=meter('PSRAM',ps/8192*100,(ps/1024).toFixed(1)+' MB','#7d8cff');
- h+=meter('总空闲',tot/10240*100,(tot/1024).toFixed(1)+' MB','var(--accent)');
+ h+=meter('内部空闲','INT FREE',fi/200*100,fi+' KB',fi<40?'#c09d99':'#96b0a1');
+ h+=meter('最大连续','LARGEST',lg/200*100,lg+' KB',lg<25?'#c09d99':'#8ba4bd');
+ h+=meter('历史最低','MIN EVER',mn/200*100,mn+' KB','#8f8c84');
+ h+=meter('PSRAM','SPIRAM',ps/8192*100,(ps/1024).toFixed(1)+' MB','#a89fc7');
+ h+=meter('总空闲','TOTAL',tot/10240*100,(tot/1024).toFixed(1)+' MB','#8ba4bd');
  h+=row('碎片度（最大块/空闲）',fi?Math.round(lg/fi*100)+'%':'—');
- $('heap').innerHTML=h}
-async function loadHeap(){const s=JSON.parse(await j('/api/status'));renderHeap(s)}
-async function loadCfg(){const c=JSON.parse(await j('/api/config'));let h='';
+ $('heap').innerHTML=h;
+}
+async function poll(){try{const s=JSON.parse(await j('/api/status'));renderStatus(s);renderHeap(s)}catch(e){$('lamp').style.background='#565349'}}
+async function loadCfg(){try{const c=JSON.parse(await j('/api/config'));let h='';
  for(const[k,lab]of[['express_cd_min','表达冷却（分）'],['idle_silence_min','内省静默（分）'],['idle_every_min','内省间隔（分）'],['quiet_start','静音窗起（时）'],['quiet_end','静音窗止（时）'],['screen_off_min','息屏（分）']])
   h+='<label>'+lab+'<input id="c_'+k+'" type="number" value="'+c[k]+'"></label>';
- $('cfg').innerHTML=h}
+ $('cfg').innerHTML=h}catch(e){}}
 async function saveCfg(){const fd=new URLSearchParams();
  for(const k of['express_cd_min','idle_silence_min','idle_every_min','quiet_start','quiet_end','screen_off_min'])fd.append(k,$('c_'+k).value);
  await j('/api/config',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:fd});
- $('cfgmsg').textContent='已保存';setTimeout(()=>$('cfgmsg').textContent='',2000);loadStatus()}
+ $('cfgmsg').textContent='已保存';setTimeout(()=>$('cfgmsg').textContent='',2000);poll()}
+async function loadSnaps(){try{$('snaps').textContent=JSON.parse(await j('/api/snapshots')).text||'（无快照）'}catch(e){}}
+async function restoreSnap(){const i=$('snapidx').value;if(i===''){$('snapmsg').textContent='先填序号';return}
+ if(!confirm('恢复到快照 #'+i+'？当前状态会先备份到 .pre，建议之后重启设备。'))return;
+ try{const r=JSON.parse(await j('/api/snapshots?restore='+encodeURIComponent(i),{method:'POST'}));
+ $('snapmsg').textContent=r.msg||(r.ok?'已恢复':'失败');if(r.ok){$('snapidx').value='';loadSnaps()}}catch(e){$('snapmsg').textContent='失败'}}
 async function doSearch(){const q=$('q').value;if(!q)return;$('mres').textContent='搜索中…';
- try{$('mres').textContent='【记忆】'+ (JSON.parse(await j('/api/memory?q='+encodeURIComponent(q))).text||'（无结果）')}catch(e){$('mres').textContent='搜索失败'}}
+ try{$('mres').textContent='【记忆】'+(JSON.parse(await j('/api/memory?q='+encodeURIComponent(q))).text||'（无结果）')}catch(e){$('mres').textContent='搜索失败'}}
 async function doWebSearch(){const q=$('q').value;if(!q)return;$('mres').textContent='设备联网搜索中（最多 8 秒）…';
  try{$('mres').textContent='【网络】'+JSON.parse(await j('/api/websearch?q='+encodeURIComponent(q))).text}catch(e){$('mres').textContent='搜索失败'}}
 async function doPaperSearch(){const q=$('q').value;if(!q)return;$('mres').textContent='设备论文检索中（Crossref，最多 8 秒；建议英文关键词）…';
  try{$('mres').textContent='【论文】'+JSON.parse(await j('/api/papersearch?q='+encodeURIComponent(q))).text}catch(e){$('mres').textContent='检索失败'}}
-async function acceptProp(){try{const r=JSON.parse(await j('/api/proposals?accept=1',{method:'POST'}));$('propmsg').textContent=r.done?'已入目标板：'+r.accepted:'（没有可接受的提案）';loadStatus();setTimeout(()=>$('propmsg').textContent='',3000)}catch(e){$('propmsg').textContent='失败'}}
-async function dropProp(){try{await j('/api/proposals?drop=1',{method:'POST'});$('propmsg').textContent='已删最新';loadStatus();setTimeout(()=>$('propmsg').textContent='',2000)}catch(e){$('propmsg').textContent='失败'}}
-async function clearProps(){try{await j('/api/proposals?clear=1',{method:'POST'});$('propmsg').textContent='已清空';loadStatus();setTimeout(()=>$('propmsg').textContent='',2000)}catch(e){$('propmsg').textContent='失败'}}
+async function acceptProp(){try{const r=JSON.parse(await j('/api/proposals?accept=1',{method:'POST'}));$('propmsg').textContent=r.done?'已入目标板：'+r.accepted:'（没有可接受的提案）';poll();setTimeout(()=>$('propmsg').textContent='',3000)}catch(e){$('propmsg').textContent='失败'}}
+async function dropProp(){try{await j('/api/proposals?drop=1',{method:'POST'});$('propmsg').textContent='已删最新';poll();setTimeout(()=>$('propmsg').textContent='',2000)}catch(e){$('propmsg').textContent='失败'}}
+async function clearProps(){if(!confirm('清空全部待确认提案？'))return;try{await j('/api/proposals?clear=1',{method:'POST'});$('propmsg').textContent='已清空';poll();setTimeout(()=>$('propmsg').textContent='',2000)}catch(e){$('propmsg').textContent='失败'}}
 async function loadChat(){try{const t=JSON.parse(await j('/api/chat?n=120')).text;
- // 倒序展示：最新在最上面（行首是 "12. {...}"，按行号降序重排）
  const rows=t.split('\n').filter(Boolean).reverse();
- $('chat').textContent=rows.join('\n')}catch(e){}}
-async function loadPrompt(){try{$('prompt').textContent=JSON.parse(await j('/api/prompt')).text||'（还没有教过技能/规则/目标）'}catch(e){}}
-function tick(){loadStatus();loadHeap()}
-tick();loadCfg();loadChat();loadPrompt();setInterval(tick,5000);
+ $('chat').textContent=rows.join('\n');
+ buildNet(t)}catch(e){}}
+// ---- 记忆星图（伪 3D 力导向：节点=记忆条，边=同目标链 + 正文 bigram 相似） ----
+const ROLEC={user:'#8ba4bd',aris:'#c09d99',event:'#c8b28b'};
+let NET={nodes:[],links:[],rotY:.5,rotX:-.22,scale:1,vel:.0035,drag:false,moved:0,sel:-1,raf:0};
+function gramsOf(t){const g=new Set,s=(t||'').replace(/[^\u4e00-\u9fa5A-Za-z0-9]+/g,'');for(let i=0;i<s.length-1;i++)g.add(s.substr(i,2));return g}
+function covG(a,b){let h=0;for(const x of a)if(b.has(x))h++;return h/(a.size||1)}
+function buildNet(raw){
+ const ns=[];
+ for(const line of raw.split('\n')){
+  const m=line.match(/^(\d+)\.\s*(\{.*)$/);if(!m)continue;
+  let o=null;try{o=JSON.parse(m[2])}catch(e){}
+  const n=o?{no:+m[1],x:o.x||'（无正文）',r:o.r||'',m:o.m||'',i:o.i||1,g:o.g||'',t:o.t||0}
+           :{no:+m[1],x:m[2],r:'',m:'',i:1,g:'',t:0};
+  n.gr=gramsOf(n.x);ns.push(n);
+ }
+ const N=ns.length;
+ ns.forEach((n,k)=>{const th=k*2.39996,ph=Math.acos(1-2*((k+.5)/Math.max(1,N))),R=175;
+  n.X=R*Math.sin(ph)*Math.cos(th);n.Y=R*Math.sin(ph)*Math.sin(th);n.Z=R*Math.cos(ph);
+  n.vx=n.vy=n.vz=0;n.deg=0;n.px=0;n.py=0;n.pz=0;n.pd=1});
+ const links=[],seen=new Set(),byG={};
+ ns.forEach((n,k)=>{if(n.g)(byG[n.g]=byG[n.g]||[]).push(k)});
+ for(const g in byG){const a=byG[g];for(let i=0;i<a.length-1;i++)if(seen.add(a[i]+'-'+a[i+1]))links.push([a[i],a[i+1],1])}
+ const cand=[];
+ for(let a=0;a<N;a++)for(let b=a+1;b<N;b++){const s=(covG(ns[a].gr,ns[b].gr)+covG(ns[b].gr,ns[a].gr))/2;if(s>=.3)cand.push([a,b,s])}
+ cand.sort((p,q)=>q[2]-p[2]);
+ for(const e of cand){if(links.length>=220)break;if(seen.add(e[0]+'-'+e[1]))links.push(e)}
+ for(const e of links){ns[e[0]].deg++;ns[e[1]].deg++}
+ NET.nodes=ns;NET.links=links;NET.sel=-1;
+ $('gstat').textContent=N+' 节点 · '+links.length+' 连线（目标线 + 相似线）';
+ if(!NET.raf)NET.raf=requestAnimationFrame(draw);
+}
+function physics(){
+ const ns=NET.nodes,L=NET.links,N=ns.length;
+ if(N<2)return;
+ for(let a=0;a<N;a++){const A=ns[a];
+  for(let b=a+1;b<N;b++){const B=ns[b];
+   const dx=A.X-B.X,dy=A.Y-B.Y,dz=A.Z-B.Z,d2=dx*dx+dy*dy+dz*dz+.01;
+   if(d2>360000)continue;
+   const f=1500/d2,d=Math.sqrt(d2),fx=dx/d*f,fy=dy/d*f,fz=dz/d*f;
+   A.vx+=fx;A.vy+=fy;A.vz+=fz;B.vx-=fx;B.vy-=fy;B.vz-=fz;}}
+ for(const e of L){const a=ns[e[0]],b=ns[e[1]];
+  const dx=b.X-a.X,dy=b.Y-a.Y,dz=b.Z-a.Z,d=Math.sqrt(dx*dx+dy*dy+dz*dz)+.01,f=(d-90)*.004;
+  const fx=dx/d*f,fy=dy/d*f,fz=dz/d*f;a.vx+=fx;a.vy+=fy;a.vz+=fz;b.vx-=fx;b.vy-=fy;b.vz-=fz;}
+ for(const n of ns){n.vx=(n.vx-n.X*.0016)*.85;n.vy=(n.vy-n.Y*.0016)*.85;n.vz=(n.vz-n.Z*.0016)*.85;
+  n.X+=n.vx;n.Y+=n.vy;n.Z+=n.vz;}
+}
+function nbSet(){const s=new Set;for(const e of NET.links){if(e[0]===NET.sel)s.add(e[1]);if(e[1]===NET.sel)s.add(e[0])}return s}
+function draw(){
+ const c=$('net');if(!c){NET.raf=0;return}
+ const ctx=c.getContext('2d'),W=c.clientWidth||640,H=c.clientHeight||420,dpr=window.devicePixelRatio||1;
+ if(c.width!==Math.round(W*dpr)||c.height!==Math.round(H*dpr)){c.width=Math.round(W*dpr);c.height=Math.round(H*dpr)}
+ ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,W,H);
+ physics();
+ if(!NET.drag)NET.rotY+=NET.vel;
+ const cy=Math.cos(NET.rotY),sy=Math.sin(NET.rotY),cx=Math.cos(NET.rotX),sx=Math.sin(NET.rotX);
+ const sc=NET.scale*Math.min(W,H)/430;
+ let maxT=0;for(const n of NET.nodes)if(n.t>maxT)maxT=n.t;
+ for(const n of NET.nodes){
+  const X1=n.X*cy+n.Z*sy,Z1=n.Z*cy-n.X*sy;
+  const Y1=n.Y*cx-Z1*sx,Z2=n.Y*sx+Z1*cx;
+  const per=360/(360+Z2);
+  n.px=W/2+X1*per*sc;n.py=H/2+Y1*per*sc;n.pz=Z2;n.pd=per;
+  const ageF=maxT?Math.min(1,Math.max(0,(maxT-n.t)/604800)):0;
+  n.al=.55+.45*(1-ageF);
+ }
+ ctx.lineWidth=1;
+ for(const e of NET.links){
+  const A=NET.nodes[e[0]],B=NET.nodes[e[1]];
+  const dim=NET.sel>=0?(e[0]===NET.sel||e[1]===NET.sel?.8:.05):(.13+e[2]*.25);
+  ctx.strokeStyle='rgba(205,215,225,'+(dim*Math.min(A.pd,B.pd)).toFixed(3)+')';
+  ctx.beginPath();ctx.moveTo(A.px,A.py);ctx.lineTo(B.px,B.py);ctx.stroke();
+ }
+ const order=NET.nodes.map((n,k)=>k).sort((a,b)=>NET.nodes[b].pz-NET.nodes[a].pz);
+ const nb=NET.sel>=0?nbSet():null;
+ for(const k of order){const n=NET.nodes[k];
+  const dim=NET.sel>=0?(k===NET.sel||nb.has(k)?1:.13):n.al;
+  const r=(2+n.i*.55+n.deg*.4)*n.pd;
+  ctx.globalAlpha=dim;ctx.fillStyle=ROLEC[n.r]||'#9a978e';
+  ctx.beginPath();ctx.arc(n.px,n.py,r,0,6.2832);ctx.fill();
+  if(k===NET.sel){ctx.globalAlpha=1;ctx.strokeStyle='#e6e3db';ctx.beginPath();ctx.arc(n.px,n.py,r+4.5,0,6.2832);ctx.stroke()}
+  ctx.globalAlpha=1;
+ }
+ NET.raf=requestAnimationFrame(draw);
+}
+function agoStr(t){const s=Math.max(0,(Date.now()/1000|0)-t);
+ if(s<3600)return Math.max(1,s/60|0)+' 分钟前';if(s<86400)return(s/3600|0)+' 小时前';return(s/86400|0)+' 天前'}
+function showSel(){
+ const g=$('gsel');
+ if(NET.sel<0){g.style.display='none';return}
+ const n=NET.nodes[NET.sel];
+ g.innerHTML='<b style="color:var(--mist)">#'+n.no+'</b> · '+(n.r==='user'?'主人':n.r==='aris'?'我':'事件')
+  +(n.t?' · '+agoStr(n.t):' · 时间未知')+(n.m?' · 情绪 '+esc(n.m):'')+(n.g?' · 目标 '+esc(n.g):'')
+  +'<br>'+esc(n.x);
+ g.style.display='block';
+}
+(function bindNet(){
+ const c=$('net');let px=0,py=0;
+ c.addEventListener('pointerdown',e=>{NET.drag=true;NET.moved=0;px=e.clientX;py=e.clientY;c.setPointerCapture(e.pointerId);c.style.cursor='grabbing'});
+ c.addEventListener('pointermove',e=>{if(!NET.drag)return;
+  const dx=e.clientX-px,dy=e.clientY-py;NET.moved+=Math.abs(dx)+Math.abs(dy);
+  NET.rotY+=dx*.008;NET.rotX=Math.max(-1.25,Math.min(1.25,NET.rotX+dy*.006));px=e.clientX;py=e.clientY});
+ c.addEventListener('pointerup',e=>{NET.drag=false;c.style.cursor='grab';
+  if(NET.moved<6){const r=c.getBoundingClientRect();let best=-1,bd=16;
+   NET.nodes.forEach((n,k)=>{const d=Math.hypot(n.px-(e.clientX-r.left),n.py-(e.clientY-r.top));if(d<bd){bd=d;best=k}});
+   NET.sel=best;showSel()}});
+ c.addEventListener('pointercancel',()=>{NET.drag=false;c.style.cursor='grab'});
+ c.addEventListener('wheel',e=>{e.preventDefault();NET.scale=Math.max(.4,Math.min(2.6,NET.scale*(e.deltaY<0?1.12:.89)))},{passive:false});
+})();
+function toggleView(){const on=$('gwrap').style.display==='none';
+ $('gwrap').style.display=on?'block':'none';
+ $('chat').style.display=on?'none':'block';
+ $('vbtn').textContent=on?'列表':'星图';
+ if(on&&!NET.raf)NET.raf=requestAnimationFrame(draw);
+ if(!on&&NET.raf){cancelAnimationFrame(NET.raf);NET.raf=0}}
+async function loadPrompt(){try{$('prompt').textContent=JSON.parse(await j('/api/prompt')).text||'（还没有教过技能/规则）'}catch(e){}}
+async function postRules(){const t=$('rtext').value;if(!t.trim()){$('rmsg').textContent='先填规则文本';return}
+ try{const r=JSON.parse(await j('/api/rules',{method:'POST',headers:{'Content-Type':'text/plain'},body:t}));
+ $('rmsg').textContent=r.ok?'已更新':'无变化';if(r.ok){$('rtext').value='';loadPrompt()}}catch(e){$('rmsg').textContent='失败'}}
+async function postSkills(){const t=$('stext').value;if(!t.trim()){$('smsg').textContent='先填技能文本';return}
+ try{const r=JSON.parse(await j('/api/skills',{method:'POST',headers:{'Content-Type':'text/plain'},body:t}));
+ $('smsg').textContent='已教 '+r.taught+' 条';if(r.taught>0){$('stext').value='';loadPrompt()}}catch(e){$('smsg').textContent='失败'}}
+poll();loadCfg();loadChat();loadPrompt();loadSnaps();setInterval(poll,5000);
 </script></body></html>)HTML";
 
 // ---------------- 工具 ----------------
