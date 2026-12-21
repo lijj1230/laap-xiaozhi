@@ -76,6 +76,57 @@ std::unique_ptr<Http> Ota::SetupHttp() {
 /* 
  * Specification: https://ccnphfhqs21z.feishu.cn/wiki/FjW6wZmisimNBBkov6OcmfvknVd
  */
+// 静态版本源（LAAP 远程升级，2026-12-21）：官方端点是 POST+设备信息协议，静态托管
+// （Gitee raw 等）接不了——GET 拉版本描述 json，响应格式与官方 firmware 段一致：
+// {"firmware":{"version":"x.y.z","url":"https://.../xiaozhi_x.y.z.bin"}}
+NetworkResult<> Ota::CheckVersionStatic() {
+    current_version_ = esp_app_get_description()->version;
+    ESP_LOGI(TAG, "Current version: %s（静态版本源）", current_version_.c_str());
+
+    auto http = SetupHttp();
+    if (auto opened = http->Open("GET", GetCheckVersionUrl()); !opened) {
+        return opened;
+    }
+    auto status_code = http->GetStatusCode();
+    if (!status_code) return std::unexpected(status_code.error());
+    if (*status_code != 200) {
+        ESP_LOGE(TAG, "Failed to fetch version json, status: %d", *status_code);
+        return std::unexpected(NetworkError::HttpFailed(*status_code));
+    }
+    std::string data = http->ReadAll();
+    http->Close();
+
+    cJSON *root = cJSON_Parse(data.c_str());
+    if (root == NULL) {
+        ESP_LOGE(TAG, "Failed to parse version json");
+        return std::unexpected(NetworkError::ProtocolError());
+    }
+    has_new_version_ = false;
+    cJSON *firmware = cJSON_GetObjectItem(root, "firmware");
+    if (cJSON_IsObject(firmware)) {
+        cJSON *version = cJSON_GetObjectItem(firmware, "version");
+        cJSON *url = cJSON_GetObjectItem(firmware, "url");
+        if (cJSON_IsString(version)) firmware_version_ = version->valuestring;
+        if (cJSON_IsString(url)) firmware_url_ = url->valuestring;
+        if (cJSON_IsString(version) && cJSON_IsString(url)) {
+            has_new_version_ = IsNewVersionAvailable(current_version_, firmware_version_);
+            if (has_new_version_) {
+                ESP_LOGI(TAG, "New version available: %s", firmware_version_.c_str());
+            } else {
+                ESP_LOGI(TAG, "Current is the latest version");
+            }
+            cJSON *force = cJSON_GetObjectItem(firmware, "force");
+            if (cJSON_IsNumber(force) && force->valueint == 1) {
+                has_new_version_ = true;
+            }
+        }
+    } else {
+        ESP_LOGW(TAG, "No firmware section in version json!");
+    }
+    cJSON_Delete(root);
+    return {};
+}
+
 NetworkResult<> Ota::CheckVersion() {
     auto& board = Board::GetInstance();
     auto app_desc = esp_app_get_description();
@@ -88,6 +139,10 @@ NetworkResult<> Ota::CheckVersion() {
     if (url.length() < 10) {
         ESP_LOGE(TAG, "Check version URL is not properly set");
         return std::unexpected(NetworkError::InvalidArgument());
+    }
+    // 静态版本源分流：URL 以 .json 结尾 = 无服务端逻辑的静态托管（2026-12-21）
+    if (url.length() >= 5 && url.compare(url.size() - 5, 5, ".json") == 0) {
+        return CheckVersionStatic();
     }
 
     auto http = SetupHttp();

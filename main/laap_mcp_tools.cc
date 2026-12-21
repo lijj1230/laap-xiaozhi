@@ -23,11 +23,13 @@
 // web_search 例外：就地同步 HTTP（协议任务本来就同步等工具结果，相机工具同模式）
 // ============================================================
 #include "mcp_server.h"
+#include "application.h"    // self.ota_check：Application::ota()/Reboot()/GetDeviceState()
 #include "laap_config.h"   // consciousness.tune：节奏调参落 NVS
 #include "laap_life.h"
 #include "laap_search.h"
 
 #include <esp_log.h>
+#include <atomic>
 
 #define TAG "laap_mcp"
 
@@ -348,5 +350,66 @@ void laap_register_consciousness_tools() {
                 });
     if (paper_tool != nullptr) paper_tool->set_run_off_main(true);
 
-    ESP_LOGI(TAG, "意识 MCP 工具已注册（16 个）");
+    // 远程升级（LAAP，2026-12-21）：主人不在家时经对话触发远程烧录——设备从静态
+    // 版本源（sdkconfig.laap 的 CONFIG_OTA_URL，Gitee raw ota.json）检查版本，
+    // 后台下载烧录（双分区+回滚保护，失败自动回旧版本），完成后自动重启切换。
+    auto* ota_tool = mcp.AddTool(
+        "self.ota_check",
+        "Check the OTA firmware source for a new firmware version and install it. "
+        "If a new version is found, download and flash runs in background and the "
+        "device reboots automatically when done. Use ONLY when the owner explicitly "
+        "asks to update/upgrade the firmware (e.g. 更新固件/升级固件/检查固件更新). "
+        "Do not call while the owner is mid-conversation.",
+        PropertyList(),
+        [](const PropertyList& properties) -> ReturnValue {
+            static std::atomic<bool> s_otaBusy{false};
+            auto& app = Application::GetInstance();
+            auto state = app.GetDeviceState();
+            if (state == kDeviceStateSpeaking || state == kDeviceStateListening) {
+                return std::string("（主人正在对话，升级会打断语音——等这轮结束后再调一次本工具）");
+            }
+            if (s_otaBusy.exchange(true)) {
+                return std::string("（升级已在进行中，无需重复调用；完成后设备会自动重启）");
+            }
+            auto check = app.ota().CheckVersion();
+            if (!check) {
+                s_otaBusy = false;
+                return std::string("（版本源暂时不可达，稍后再试一次）");
+            }
+            if (!app.ota().HasNewVersion()) {
+                s_otaBusy = false;
+                return std::string("（已是最新版本 " + app.ota().GetCurrentVersion() + "，无需升级）");
+            }
+            // 后台升级任务：下载 3MB+写 flash 数十秒——不能占 MCP worker/主循环。
+            // 单飞由 s_otaBusy 保证；静态 ctx 复用（captureless lambda 直读 static 局部）
+            static std::string s_upUrl, s_upVer;
+            s_upUrl = app.ota().GetFirmwareUrl();
+            s_upVer = app.ota().GetFirmwareVersion();
+            auto upgrade_task = [](void*) {
+                auto& a = Application::GetInstance();
+                ESP_LOGI("laap_ota", "开始后台升级 → %s", s_upVer.c_str());
+                bool ok = a.ota().StartUpgrade([](int progress, size_t speed) {
+                    if (progress % 10 == 0)
+                        ESP_LOGI("laap_ota", "升级进度 %d%%（%uB/s）", progress, (unsigned)speed);
+                });
+                if (ok) {
+                    ESP_LOGI("laap_ota", "升级完成，3 秒后重启切换分区（回滚保护已就位）");
+                    vTaskDelay(pdMS_TO_TICKS(3000));
+                    a.Schedule([]() { Application::GetInstance().Reboot(); });
+                } else {
+                    ESP_LOGE("laap_ota", "升级失败——留在当前分区（双分区回滚），解锁重试");
+                    s_otaBusy = false;
+                }
+                vTaskDelete(nullptr);
+            };
+            if (xTaskCreate(upgrade_task, "laap_ota_up", 8192, nullptr, 1, nullptr) != pdPASS) {
+                s_otaBusy = false;
+                return std::string("（升级任务创建失败——内存紧张，稍后再试）");
+            }
+            return std::string("（发现新版本 " + s_upVer + "，正在后台下载烧录，完成后自动重启——"
+                               "本会话到此为止，勿再调用任何工具）");
+        });
+    if (ota_tool != nullptr) ota_tool->set_run_off_main(true);
+
+    ESP_LOGI(TAG, "意识 MCP 工具已注册（17 个）");
 }

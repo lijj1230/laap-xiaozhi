@@ -16,6 +16,9 @@ public:
     ~Ota();
 
     NetworkResult<> CheckVersion();
+    // 静态版本源（Gitee/GitHub raw 等静态托管）：GET 版本描述 json，无服务端逻辑。
+    // CheckVersion 内部按 URL 以 .json 结尾自动分流到这里（LAAP 远程升级用）
+    NetworkResult<> CheckVersionStatic();
     esp_err_t Activate();
     bool HasActivationChallenge() { return has_activation_challenge_; }
     bool HasNewVersion() { return has_new_version_; }

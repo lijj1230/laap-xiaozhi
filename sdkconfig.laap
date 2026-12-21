@@ -2,3 +2,8 @@
 # 用法：idf.py -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.esp32s3;sdkconfig.laap" build
 CONFIG_BOARD_TYPE_LICHUANG_DEV_S3=y
 CONFIG_LANGUAGE_ZH_CN=y
+
+# ---- 远程 OTA（LAAP，2026-12-21）：静态版本源（Gitee raw）----
+# URL 以 .json 结尾 → ota.cc 走 CheckVersionStatic（GET 拉 json，无服务端逻辑）；
+# 设备启动自动检查 + self.ota_check 工具远程触发。实名/公开化后此源即刻生效。
+CONFIG_OTA_URL="https://gitee.com/lijj1230/laap-ota/raw/master/ota/ota.json"
