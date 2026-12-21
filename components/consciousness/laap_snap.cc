@@ -15,6 +15,8 @@ struct SnapEntry {
   const char* path;
 };
 // 快照链覆盖全部"自我"载体（与原版一致；本移植版无 emb 向量文件）
+// P0-3（2026-12-21 调研落地）：goals 也进快照链——goal_update/rules.apply/skills.teach
+// 三个自进化写入点先快照再写，坏写可回滚（2612.01076 checkpoint-resume 思路）
 static const SnapEntry SNAPS[] = {
   { "semantic",  "/mem/semantic.txt"  },
   { "episodes",  "/mem/episodes.jsonl" },
@@ -22,6 +24,8 @@ static const SnapEntry SNAPS[] = {
   { "rules",     "/mem/rules.txt"     },
   { "skills",    "/mem/skills.txt"    },
   { "relations", "/mem/relations.jsonl" },
+  { "goals",     "/mem/intents.txt"   },
+  { "lessons",   "/mem/lessons.txt"   },
 };
 static const int SNAP_N = (int)(sizeof(SNAPS) / sizeof(SNAPS[0]));
 static const char* SNAP_DIR = "/snap";

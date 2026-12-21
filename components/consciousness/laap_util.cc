@@ -75,7 +75,8 @@ std::string json_escape(const std::string& s) {
 // ---- 二字组覆盖率 ----
 // UTF-8 感知的"字符"切分：取每个字符的首字节位置序列，二字组 = 相邻字符对。
 // small 的字符对（去重）有多少出现在 big 中。
-static void collect_char_starts(const std::string& s, std::vector<size_t>& starts) {
+// （2026-12-21 调研落地：召回稀有度加权与发散度度量也要切字，导出公用）
+void collect_char_starts(const std::string& s, std::vector<size_t>& starts) {
   starts.clear();
   for (size_t i = 0; i < s.size();) {
     starts.push_back(i);

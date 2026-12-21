@@ -2,7 +2,9 @@
 // ============================================================
 // LAAP-lite 公共工具（移植自 laap-esp32 laap_llm/laap_memory 内的公共函数）
 // ============================================================
+#include <cstddef>
 #include <string>
+#include <vector>
 
 namespace laap {
 
@@ -21,5 +23,8 @@ float bigram_coverage(const std::string& small, const char* big, size_t bigLen);
 
 // 二字组多数命中：small 的二字组 ≥30% 出现在 big 里（召回加分判据）
 bool bigram_mostly_in(const std::string& small, const std::string& big);
+
+// 字符串按 UTF-8"字符"切分的首字节偏移序列（多字节安全；词项切分/发散度用）
+void collect_char_starts(const std::string& s, std::vector<size_t>& starts);
 
 }  // namespace laap

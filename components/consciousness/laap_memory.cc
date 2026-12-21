@@ -10,6 +10,7 @@
 #include <ctime>
 #include <cstring>
 #include <cstdlib>
+#include <cctype>
 #include <algorithm>
 #include <deque>
 
@@ -318,6 +319,47 @@ std::string MemorySystem::recentContext(int maxChars) {
 // recentContext 与 episodicNumberedTail 覆盖其场景；git 历史可找回）
 
 // ================= recallSmart（关键词通道+关系事实，资源适配度调制深度） =================
+// P0-2 稀有度加权（IMPRINT-lite，2026-12 调研 arXiv 2612.30095）：查询切词
+//（CJK 相邻双字 bigram + ASCII 词），对召回缓冲 memmem 实扫文档频率 df，
+// 稀有词（df≤0.25）按 (1-df/0.25)² 加权进命中行总分——无嵌入/无索引/无训练。
+static const char* RARE_STOP[] = {
+    "the", "and", "for", "with", "that", "this", "from", "have", "are", "was",
+    "will", "what", "when", "how", "why", "who", "you", "your", "not", "but"};
+static constexpr size_t RARE_MAX = 64;              // 词数上限（控最坏扫描量）
+static constexpr size_t RARE_SCAN_CAP = 512 * 1024; // df 实扫字节预算（常态 episodes 远小于此）
+
+static void rare_push(std::vector<std::string>& ts, const std::string& t) {
+  for (auto& e : ts) if (e == t) return;
+  if (ts.size() < RARE_MAX) ts.push_back(t);
+}
+
+static void rare_terms(const std::string& q, std::vector<std::string>& ts) {
+  std::vector<size_t> starts;
+  collect_char_starts(q, starts);
+  for (size_t i = 0; i + 1 < starts.size(); i++) {
+    size_t a = starts[i], b = starts[i + 1];
+    if (b - a == 6 && (unsigned char)q[a] >= 0x80 && (unsigned char)q[a + 3] >= 0x80)
+      rare_push(ts, q.substr(a, 6));   // 相邻两个 CJK 字的双字 bigram
+  }
+  size_t i = 0;
+  while (i < q.size()) {
+    if (isalnum((unsigned char)q[i])) {
+      size_t j = i;
+      std::string w;
+      while (j < q.size() && isalnum((unsigned char)q[j])) {
+        w += (char)tolower((unsigned char)q[j]);
+        j++;
+      }
+      i = j;
+      if (w.size() >= 3) {
+        bool stop = false;
+        for (auto* s : RARE_STOP) if (w == s) { stop = true; break; }
+        if (!stop) rare_push(ts, w);
+      }
+    } else i++;
+  }
+}
+
 std::string MemorySystem::recallSmart(const std::string& query, int maxChars, bool allowNet) {
   std::lock_guard<std::recursive_mutex> g(mux_);
   // hits 只存缓冲内偏移（不复制整行）——大文件读进 PSRAM，内部堆零整块负担
@@ -347,6 +389,14 @@ std::string MemorySystem::recallSmart(const std::string& query, int maxChars, bo
   char* all = fs_read_alloc(EP_PATH, FILE_CAP, allLen);
   if (all == nullptr) return rel;
 
+  // P0-2：查询切词 + 逐行 df 统计（稀有词在少量行出现→加分权重高）
+  std::vector<std::string> rts;
+  rare_terms(query, rts);
+  std::vector<uint16_t> dfc;
+  std::vector<float> rw;
+  if (!rts.empty()) { dfc.assign(rts.size(), 0); rw.assign(rts.size(), 0.0f); }
+  size_t lineTotal = 0;
+
   size_t pos = 0;
   while (pos < allLen) {
     size_t eol = pos;
@@ -354,6 +404,11 @@ std::string MemorySystem::recallSmart(const std::string& query, int maxChars, bo
     std::string l(all + pos, eol - pos);
     size_t off = pos;
     pos = eol + 1;
+    if (!rts.empty() && !l.empty() && pos <= RARE_SCAN_CAP) {
+      lineTotal++;
+      for (size_t t = 0; t < rts.size(); t++)
+        if (l.find(rts[t]) != std::string::npos) dfc[t]++;
+    }
     if (l.empty() || l.find(query) == std::string::npos) continue;
     float fw, fr;
     parse_wt(l, fw, fr);
@@ -367,6 +422,21 @@ std::string MemorySystem::recallSmart(const std::string& query, int maxChars, bo
     // recency×importance×relevance 三项加权（旧权重 0.5/0.5，新增重要性维度）
     hits.push_back({off, l.size(),
                     wn * 0.35f + fr * 0.35f + iw * 0.30f + ib + mb + gb});
+  }
+  // P0-2：df→权重→命中行稀有度加分（行内稀词越多越靠前，钳 0..1 再乘系数）
+  if (lineTotal > 0) {
+    for (size_t t = 0; t < rts.size(); t++) {
+      float df = (float)dfc[t] / (float)lineTotal;
+      if (df > 0.0f && df <= 0.25f) { float x = 1.0f - df / 0.25f; rw[t] = x * x; }
+    }
+    for (auto& h : hits) {
+      std::string hl(all + h.off, h.len);
+      float s = 0;
+      for (size_t t = 0; t < rts.size(); t++)
+        if (rw[t] > 0.0f && hl.find(rts[t]) != std::string::npos) s += rw[t];
+      if (s > 1.0f) s = 1.0f;
+      h.score += s * 0.40f;
+    }
   }
   if (hits.empty()) {
     heap_caps_free(all);

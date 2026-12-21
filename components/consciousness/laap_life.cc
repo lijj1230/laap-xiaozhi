@@ -96,7 +96,16 @@ static RTC_NOINIT_ATTR BlackboxRTC s_bbRtc;
 static const uint32_t kBBMagic = 0x424B5831UL;
 
 // ---- P1-1 教训候选（FGSE/Onus-lite）：候选 → 收魂证据 → 转正 ----
-struct Lesson { std::string text; uint8_t state; uint8_t hits; uint32_t ts; };
+// P0-1 教训证据配对（RoVeRSI-lite，2026-12-21 调研）：教训带"来源目标"，
+// 之后只有**同一目标的**成功会话才算证据（噪声反馈不配对=奖励复现错误）；
+// 转正后同目标再空转=反证，降回候选（持续验证：保留/修改/移除）。
+struct Lesson {
+  std::string text;
+  std::string goal;   // 来源目标正文前缀（旧格式无此字段=空，证据退回全局计数）
+  uint8_t state;      // 0=候选 1=转正
+  uint8_t hits;
+  uint32_t ts;
+};
 static Lesson s_lessons[6];
 static int s_lessonN = 0;
 
@@ -272,6 +281,7 @@ bool life_teach_skill(const std::string& trigger, const std::string& instruction
 
 std::string life_apply_rules(const std::string& rulesText) {
   if (rulesText.empty()) return "未写入：规则文本为空";
+  laapSnapMake("rules", true);   // P0-3：自进化写入点先强制快照（跳过 12h 节流），坏写可回滚
   bool ok = rules.apply(rulesText);   // 合并语义（见 laap_rules.cc）：绝不删未涉及的规则
   std::string cur = rules.text();
   std::string out = ok
@@ -352,6 +362,7 @@ std::string life_goal_context() {
 
 bool life_goal_update(const std::string& textOrPrefix, uint8_t action,
                       const std::string& note, uint8_t* statusOut) {
+  laapSnapMake("goals", true);   // P0-3：目标写入点先强制快照
   bool ok = mind.goalUpdate(textOrPrefix, action, note, statusOut);
   if (ok) life_note_goal_update_seen();
   return ok;
@@ -534,7 +545,14 @@ static void lessons_load() {
     l.state = (uint8_t)atoi(ln.substr(0, b1).c_str());
     l.hits = (uint8_t)atoi(ln.substr(b1 + 1, b2 - b1 - 1).c_str());
     l.ts = (uint32_t)strtoul(ln.substr(b2 + 1, b3 - b2 - 1).c_str(), nullptr, 10);
-    l.text = utf8_cut(sanitize_utf8(ln.substr(b3 + 1)), 80);
+    // v2 行式 state|hits|ts|goal|text；旧 4 段 state|hits|ts|text 兼容（goal 空）
+    size_t b4 = ln.find('|', b3 + 1);
+    if (b4 != std::string::npos) {
+      l.goal = utf8_cut(sanitize_utf8(ln.substr(b3 + 1, b4 - b3 - 1)), 24);
+      l.text = utf8_cut(sanitize_utf8(ln.substr(b4 + 1)), 80);
+    } else {
+      l.text = utf8_cut(sanitize_utf8(ln.substr(b3 + 1)), 80);
+    }
     if (l.text.size() < 6 || l.state > 1) continue;
     s_lessons[s_lessonN++] = l;
   }
@@ -549,22 +567,29 @@ static void lessons_save() {
     out += '|';
     out += std::to_string((unsigned long)s_lessons[i].ts);
     out += '|';
+    out += s_lessons[i].goal;
+    out += '|';
     out += s_lessons[i].text;
     out += '\n';
   }
   fs_write("/mem/lessons.txt", out);
 }
 
-static void lesson_candidate(const std::string& raw) {
+static void lesson_candidate(const std::string& raw, const std::string& goal) {
   std::string t = utf8_cut(sanitize_utf8(raw), 80);
   for (size_t p; (p = t.find('|')) != std::string::npos; ) t[p] = ' ';
   for (size_t p; (p = t.find('\x1F')) != std::string::npos; ) t[p] = ' ';
   for (size_t p; (p = t.find('\n')) != std::string::npos; ) t[p] = ' ';
   for (size_t p; (p = t.find('\r')) != std::string::npos; ) t[p] = ' ';
+  std::string g = utf8_cut(sanitize_utf8(goal), 24);
+  for (size_t p; (p = g.find('|')) != std::string::npos; ) g[p] = ' ';
   if (t.size() < 6) return;
   for (int i = 0; i < s_lessonN; i++) {
     if (s_lessons[i].text != t) continue;
-    if (s_lessons[i].state == 0) return;   // 已在候选区
+    if (s_lessons[i].state == 0) {
+      if (s_lessons[i].goal.empty() && !g.empty()) s_lessons[i].goal = g;   // 补挂来源
+      return;   // 已在候选区
+    }
     if (s_lessons[i].state == 1) return;   // 已转正：不降级
   }
   if (s_lessonN >= 6) {
@@ -584,20 +609,28 @@ static void lesson_candidate(const std::string& raw) {
   }
   Lesson l;
   l.text = t;
+  l.goal = g;
   l.state = 0;
   l.hits = 0;
   l.ts = (uint32_t)time(nullptr);
   if (l.ts <= 1700000000) l.ts = 0;
   s_lessons[s_lessonN++] = l;
   lessons_save();
-  ESP_LOGI(TAG, "教训入候选区：%s", t.c_str());
+  ESP_LOGI(TAG, "教训入候选区（%s）：%s", g.c_str(), t.c_str());
 }
 
-// 一次成功的目标工作会话 = 候选教训被遵循且有效的证据
-static void lesson_evidence() {
+// 一次成功的目标工作会话 = 候选教训被遵循且有效的证据（RoVeRSI-lite）：
+// 只给**来源目标与本会话目标相关**的候选记证据——一次成功就给所有候选 +1，
+// 是用噪声反馈奖励与该教训无关的修改（2026-12-21 调研 2612.25282 结论）。
+// goal 为空的旧格式条目按全局证据兼容计数（只此一次的过渡）。
+static void lesson_evidence(const std::string& goalText) {
   bool changed = false;
   for (int i = 0; i < s_lessonN; i++) {
     if (s_lessons[i].state != 0) continue;
+    if (!s_lessons[i].goal.empty() && !goalText.empty() &&
+        !bigram_mostly_in(s_lessons[i].goal, goalText) &&
+        !bigram_mostly_in(goalText, s_lessons[i].goal))
+      continue;   // 证据与教训不同源：不算
     if (s_lessons[i].hits < 9) s_lessons[i].hits++;
     changed = true;
     if (s_lessons[i].hits >= 2) {
@@ -605,6 +638,26 @@ static void lesson_evidence() {
       memory.logEvent("event", "【教训转正】" + s_lessons[i].text);
       ESP_LOGI(TAG, "教训转正：%s", s_lessons[i].text.c_str());
     }
+  }
+  if (changed) lessons_save();
+}
+
+// 转正后的持续验证（RoVeRSI 保留/移除）：同目标再次空转=反证，降回候选
+// 并保留 1 次历史证据（一次新证据即可复转正，不会来回震荡清零）。
+static void lesson_refute(const std::string& goalText) {
+  bool changed = false;
+  for (int i = 0; i < s_lessonN; i++) {
+    if (s_lessons[i].state != 1) continue;
+    if (!s_lessons[i].goal.empty() && !goalText.empty() &&
+        !bigram_mostly_in(s_lessons[i].goal, goalText) &&
+        !bigram_mostly_in(goalText, s_lessons[i].goal))
+      continue;
+    s_lessons[i].state = 0;
+    s_lessons[i].hits = 1;
+    changed = true;
+    memory.logEvent("event", "【教训回退】「" + utf8_cut(goalText, 24) +
+                                 "」又空转了，教训降回候选观察：" + s_lessons[i].text);
+    ESP_LOGI(TAG, "教训反证降级：%s", s_lessons[i].text.c_str());
   }
   if (changed) lessons_save();
 }
@@ -754,26 +807,80 @@ static float identity_score() {
 }
 
 // ============================================================
-// P1-3 容量预测（BodyFutures-lite）：内部堆/PSRAM/身体压力不够就不开魂会
+// P1-3 容量预测（BodyFutures-lite）+ P0-4 三档降级（2612.01076 功能性稳态：
+// 显式降级动作优于硬拒绝——低容量期砍功能而不是一刀切关机）。
+//   0=full 全功能；1=degraded 最小推进（无检索/无提案的缩减契约）；
+//   2=offline 只保命（节流留痕，不开魂会）
 // ============================================================
-static bool capacity_ok() {
+static int capacity_tier() {
   uint32_t blk =
       (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   uint32_t ps = (uint32_t)heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
-  if (blk < 20000) return false;          // 云会话+记忆整理需要连续内部块
-  if (ps < 96 * 1024) return false;
-  if (mind.bodyStrain > 0.60f) return false;   // 过热/信号差：先保命
-  return true;
+  if (blk >= 20000 && ps >= 96 * 1024 && mind.bodyStrain <= 0.60f) return 0;
+  if (blk >= 14000 && ps >= 64 * 1024 && mind.bodyStrain <= 0.75f) return 1;
+  return 2;
+}
+
+static bool capacity_ok() {
+  return capacity_tier() == 0;   // 晨间整理等重活仍要求满档
 }
 
 static std::string capacity_line() {
   uint32_t blk =
       (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   uint32_t ps = (uint32_t)heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+  static const char* kTier[] = {"开", "降级", "停"};
   char b[128];
   snprintf(b, sizeof(b), "内部最大块%uKB PSRAM%uKB 魂会闸%s", (unsigned)(blk / 1024),
-           (unsigned)(ps / 1024), capacity_ok() ? "开" : "关");
+           (unsigned)(ps / 1024), kTier[capacity_tier()]);
   return std::string(b);
+}
+
+// ============================================================
+// P0-5 C1 发散度候选（Semantic Lenia-lite，2026-12 调研 arXiv 2608.11657）：
+// 心智住在参数空间的一条"可居住脊"上——产出过于同质（相邻情景互相覆盖度
+// 过高）= 掉出脊，进入自强化闭环（审计已见独白主题卡死"安静"的案例）。
+// 度量近 8 条情景的两两 bigram 覆盖均值，低于脊底就往 C1 候选区投一条
+// 发散提议——换不换气口由念头竞争（competeWorkspace）决定，不硬打断。
+// ============================================================
+static std::string epi_x_text(const std::string& line) {
+  size_t xp = line.find("\"x\":\"");
+  if (xp == std::string::npos) return "";
+  std::string x = line.substr(xp + 5);
+  size_t xe = x.rfind('"');
+  if (xe == std::string::npos || xe == 0) return "";
+  x = x.substr(0, xe);
+  auto repl = [&](const char* a, const char* b) {
+    size_t p;
+    while ((p = x.find(a)) != std::string::npos) x.replace(p, strlen(a), b);
+  };
+  repl("\\n", " "); repl("\\t", " "); repl("\\\"", "\"");
+  return sanitize_utf8(x);
+}
+
+static float tail_divergence(const std::string& tail, int& cnt) {
+  static const int kMax = 8;
+  std::string texts[kMax];
+  cnt = 0;
+  size_t pos = 0;
+  while (pos < tail.size() && cnt < kMax) {
+    size_t eol = tail.find('\n', pos);
+    if (eol == std::string::npos) eol = tail.size();
+    std::string x = epi_x_text(tail.substr(pos, eol - pos));
+    pos = eol + 1;
+    if (x.empty()) continue;
+    texts[cnt++] = utf8_cut(x, 80);
+  }
+  if (cnt < 3) return 1.0f;   // 样本不足：视作够发散（不触发）
+  float sum = 0;
+  int pairs = 0;
+  for (int i = 0; i < cnt; i++)
+    for (int j = i + 1; j < cnt; j++) {
+      sum += (bigram_coverage(texts[i], texts[j]) +
+              bigram_coverage(texts[j], texts[i])) * 0.5f;
+      pairs++;
+    }
+  return pairs ? sum / pairs : 1.0f;
 }
 
 // ============================================================
@@ -917,6 +1024,7 @@ static bool try_monologue(bool force) {
       // 没定下一步：按目标性质生成一个默认动作并写回（只发生一次，写后 next 非空）
       next = "联网搜一条与「" + utf8_cut(text, 20) + "」相关的最新信息";
       uint8_t st;
+      laapSnapMake("goals", true);   // P0-3：内省写回也是目标写入点
       mind.goalUpdate(text, 1, next, &st);
       memory.logGoalEvent("event", "【内省】目标「" + utf8_cut(text, 30) + "」下一步：" +
                                        utf8_cut(next, 50), text);
@@ -961,10 +1069,18 @@ static void try_soulmeet(uint32_t nowMs) {
   localtime_r(&nowT, &tv);
   if (tv.tm_hour < 8 || tv.tm_hour >= 22) return;
   (void)s_smDay;   // 间隔闸已由 s_lastSmMs 承担；s_smDay 保留诊断位
-  if (!capacity_ok()) {
-    ESP_LOGI(TAG, "魂会跳过：容量不足（%s）", capacity_line().c_str());
+  // P0-4 三档降级：停档节流留痕不开会；降级档改走缩减契约（见下方 pend 分支）
+  int tier = capacity_tier();
+  if (tier == 2) {
+    static uint32_t s_lastOffMs = 0;
+    if (s_lastOffMs == 0 || nowMs - s_lastOffMs > 4UL * 3600000UL) {
+      s_lastOffMs = nowMs;
+      memory.logEvent("event", "【降级】容量不足，暂停目标工作只保命（" + capacity_line() + "）。");
+      ESP_LOGW(TAG, "魂会停档：%s", capacity_line().c_str());
+    }
     return;
   }
+  if (tier == 1) ESP_LOGI(TAG, "魂会降级档：%s", capacity_line().c_str());
   // P2-3 魂议：三魂投票，少数服从多数；幽精有否决权（主人在/信任低）
   bool councilOk = false;
   s_councilLine = soul_council(councilOk);
@@ -978,17 +1094,31 @@ static void try_soulmeet(uint32_t nowMs) {
   mind.goalBrief(gi, text, prog, next);
   // 2026-12-20 契约改版：知识优先 + 检索分流（新闻→web_search，学术→paper_search），
   // 并开放进化提案通道。改用堆上 std::string（旧 768B 栈缓冲装不下新契约且会截断）。
-  std::string pend =
-      "【魂会】这不是主人说话。现在做一次目标推进，围绕目标「" + utf8_cut(text, 40) + "」：" +
-      (prog.empty() ? "" : "上次进展：" + utf8_cut(prog, 60) + "。") +
-      "请依次：①用 consciousness.recall 查相关记忆（先看上次做到哪）；"
-      "②先判断：凭你自己的知识能否写出实质进展？能就直接想清楚内化；"
-      "需要新事实时才检索——学术/原理/理论用 self.paper_search（英文关键词），"
-      "新闻/时事用 self.web_search；"
-      "③用 consciousness.goal_update 把关键进展或下一步写回（goal 填目标正文或开头，"
-      "action=progress/next/blocked/done，note 一句话）；"
-      "④若发现能改进你自身固件或能力的想法，用 consciousness.record_insight 记一条提案；"
-      "⑤最后一两句小结。目标已完成就直接 action=done。禁止寒暄。";
+  // P0-4 降级档缩减契约：砍检索/提案通道（检索最耗云会话与内存），保 recall+写回+小结
+  std::string pend;
+  if (tier == 1) {
+    pend =
+        "【魂会·降级】这不是主人说话。设备资源紧张，本次只做最小推进，围绕目标「" +
+        utf8_cut(text, 40) + "」：" +
+        (prog.empty() ? "" : "上次进展：" + utf8_cut(prog, 60) + "。") +
+        "不要使用检索类工具，凭已有记忆直接思考："
+        "①用 consciousness.recall 查上次做到哪；"
+        "②用 consciousness.goal_update 写回一步实质进展或下一步"
+        "（goal 填目标正文或开头，action=progress/next/blocked/done，note 一句话）；"
+        "③一句小结。目标已完成就直接 action=done。禁止寒暄。";
+  } else {
+    pend =
+        "【魂会】这不是主人说话。现在做一次目标推进，围绕目标「" + utf8_cut(text, 40) + "」：" +
+        (prog.empty() ? "" : "上次进展：" + utf8_cut(prog, 60) + "。") +
+        "请依次：①用 consciousness.recall 查相关记忆（先看上次做到哪）；"
+        "②先判断：凭你自己的知识能否写出实质进展？能就直接想清楚内化；"
+        "需要新事实时才检索——学术/原理/理论用 self.paper_search（英文关键词），"
+        "新闻/时事用 self.web_search；"
+        "③用 consciousness.goal_update 把关键进展或下一步写回（goal 填目标正文或开头，"
+        "action=progress/next/blocked/done，note 一句话）；"
+        "④若发现能改进你自身固件或能力的想法，用 consciousness.record_insight 记一条提案；"
+        "⑤最后一两句小结。目标已完成就直接 action=done。禁止寒暄。";
+  }
   if (s_smIdleSettle)   // 上一次魂会空转：显式警告（结算回填，同任务无锁）
     pend += "注意：上一次你没有写回，这次 goal_update 是硬性要求。";
   if (knock_and_pend(sanitize_utf8(utf8_cut(pend, 1200)))) {
@@ -1129,7 +1259,7 @@ static void drain_notes() {
               mind.trustUpdate(1, 0);
               mind.onDiscovery(0.4f);       // 推进目标=发现新知（好奇满足）
               mind.valenceNudge(0.05f);
-              lesson_evidence();            // P1-1：成功执行=候选教训的收魂证据
+              lesson_evidence(gtext);       // P0-1：同目标成功会话=教训证据（配对计数）
               s_smFailStreak = 0;
               ESP_LOGI(TAG, "目标推进结算：[%d]「%s」已写回", settleGoal + 1, gtext.c_str());
             } else {
@@ -1140,8 +1270,10 @@ static void drain_notes() {
                   gtext);
               mind.trustUpdate(0, 1);
               mind.valenceNudge(-0.05f);
-              // P1-1：教训先进候选区，之后有成功会话作证才转正（不直接当真理）
-              lesson_candidate("目标空转时先查上次做到哪，再动手写回进展");
+              // P0-1：教训先进候选区（挂来源目标），同目标成功会话作证才转正；
+              // 转正后同目标再空转=反证，降回候选（RoVeRSI 持续验证）
+              lesson_candidate("目标空转时先查上次做到哪，再动手写回进展", gtext);
+              lesson_refute(gtext);
               mind.submitWorkspace("lesson", "目标「" + utf8_cut(gtext, 24) +
                                                  "」这次没有写回进展", 0.60f);
               if (s_smFailStreak < 3) s_smFailStreak++;
@@ -1167,6 +1299,7 @@ static void drain_notes() {
       size_t bar = text.find('|');
       if (bar != std::string::npos) {
         std::string trig = text.substr(0, bar), instr = text.substr(bar + 1);
+        laapSnapMake("skills", true);   // P0-3：技能写入点先强制快照
         if (!skills.teach(trig, instr))
           ESP_LOGW(TAG, "MCP 教技能不合规：「%s」", text.c_str());
         else
@@ -1351,6 +1484,22 @@ static void life_task(void*) {
                                0.66f);
           s_lastStallMs = nowMs;
         }
+      }
+    }
+    // ---- P0-5 发散度候选：近 8 条情景太同质 → 投发散提议进 C1（1h 一次）----
+    {
+      static uint32_t s_lastDivergeMs = 0;
+      if ((s_lastDivergeMs == 0 || nowMs - s_lastDivergeMs > 3600000UL) &&
+          !host_busy() && !owner_recent(5 * 60000UL) && capacity_tier() < 2) {
+        int divCnt = 0;
+        float div = tail_divergence(memory.episodicNumberedTail(8), divCnt);
+        s_lastDivergeMs = nowMs;   // 无论是否触发都按小时计（度量本身有整读 IO）
+        if (div < 0.18f)
+          mind.submitWorkspace("diverge",
+                               "最近的想法有点同质（发散度 " +
+                                   std::to_string((int)(div * 100)) + "/100），"
+                                   "换个没碰过的话题或方向看看？",
+                               0.50f);
       }
     }
     // ---- P1/P2 日检：提案/候选教训过期（每天 4 点一次）----
