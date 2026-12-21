@@ -15,6 +15,9 @@
 #include <mbedtls/base64.h>
 
 #include "cjson_utils.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/queue.h"
 
 class ImageContent {
 private:
@@ -264,6 +267,9 @@ private:
     PropertyList properties_;
     ToolCallback callback_;
     bool user_only_ = false;
+    // 重工具标志（审计 2026-12-21 P1）：true = 在 MCP worker 任务执行，不占主事件
+    // 循环（默认 false，上游行为不变）。tools/call 的参数校验仍在协议任务完成。
+    bool run_off_main_ = false;
 
 public:
     McpTool(const std::string& name, const std::string& description, const PropertyList& properties,
@@ -271,10 +277,12 @@ public:
         : name_(name), description_(description), properties_(properties), callback_(callback) {}
 
     void set_user_only(bool user_only) { user_only_ = user_only; }
+    void set_run_off_main(bool v) { run_off_main_ = v; }
     inline const std::string& name() const { return name_; }
     inline const std::string& description() const { return description_; }
     inline const PropertyList& properties() const { return properties_; }
     inline bool user_only() const { return user_only_; }
+    inline bool run_off_main() const { return run_off_main_; }
 
     std::string to_json() const {
         std::vector<std::string> required = properties_.GetRequired();
@@ -430,17 +438,33 @@ public:
 
     void AddCommonTools();
     void AddUserOnlyTools();
-    void AddTool(std::unique_ptr<McpTool> tool);
-    void AddTool(const std::string& name, const std::string& description,
-                 const PropertyList& properties, ToolCallback callback);
-    void AddUserOnlyTool(const std::string& name, const std::string& description,
-                         const PropertyList& properties, ToolCallback callback);
+    // 返回已注册工具指针（便于对个别工具 set_run_off_main(true)）；重名注册返回 nullptr
+    McpTool* AddTool(std::unique_ptr<McpTool> tool);
+    McpTool* AddTool(const std::string& name, const std::string& description,
+                     const PropertyList& properties, ToolCallback callback);
+    McpTool* AddUserOnlyTool(const std::string& name, const std::string& description,
+                             const PropertyList& properties, ToolCallback callback);
     void ParseMessage(const cJSON* json, ResponseSender response_sender = nullptr);
     void ParseMessage(const std::string& message, ResponseSender response_sender = nullptr);
 
 private:
     McpServer();
     ~McpServer();
+
+    // ---- 重工具 worker（审计 2026-12-21 P1：工具经主任务执行时，就地同步 HTTP
+    //      的搜索类工具会冻结主事件循环 8~30s=上行音频停发。标记 run_off_main 的
+    //      工具改在专用低优先级任务执行；结果仍经 Application::SendMcpMessage 的
+    //      Schedule 回主任务发送，协议线程契约不变）----
+    struct ToolWorkItem {
+        McpTool* tool;
+        PropertyList arguments;
+        int id;
+        ResponseSender sender;
+    };
+    void EnsureToolWorker();
+    void ToolWorkerLoop();
+    static void ToolWorkerEntry(void* arg);
+    QueueHandle_t tool_worker_queue_ = nullptr;
 
     void ParseCapabilities(const cJSON* capabilities);
 

@@ -8,6 +8,8 @@
 #include "laap_imu.h"     // QMI8658：世界模型 motion 通道
 #include "laap_organism.h"   // P2 Core War 式自复制沙盒（空闲玩具层）
 #include "laap_util.h"   // json_escape（快照内嵌技能/规则/目标文本）
+#include "laap_r0.h"     // R0 ESN 世界预测环（2026-12-21 补移植——审计遗漏项）
+#include "laap_snap.h"   // 自我快照/回滚（夜间整理链的后悔药——审计遗漏项）
 
 #include <esp_log.h>
 #include <esp_timer.h>
@@ -23,8 +25,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <atomic>
 #include <deque>
 #include <utility>
+#include "esp_attr.h"    // RTC_NOINIT_ATTR（黑匣子现场跨重启保持）
 
 static const char* TAG = "laap_life";
 
@@ -76,6 +80,21 @@ static const char* KNOCK = "（心声）";
 static std::string s_pendingSay;
 static uint32_t s_pendingSayMs = 0;
 
+// ---- 黑匣子现场（RTC 慢速内存；跨重启保持、冷上电随机清 magic）----
+// IDF 无公开 panic hook（esp_panic_handler 是私有头），原版 Arduino panic
+// 钩子抓 PC/回溯的机制无法平移——改为"喂狗式"：心跳每拍把此刻状态写进 RTC，
+// 异常重启后读出，与复位原因一起进情景记忆（崩溃前在干什么可考）。
+struct BlackboxRTC {
+  uint32_t magic;      // 0x424B5831 "BKX1"（合法现场标志）
+  uint32_t beatNo;     // 崩溃前心跳拍号
+  uint32_t lastKind;   // 最近一次记账条目类型（8=云情绪…0=主人话）
+  uint32_t heapMin;    // 内部堆历史最小块（碎片/泄漏现场）
+  uint32_t upSec;      // 崩溃前已运行秒数
+  uint32_t goalN;      // 当时目标数
+};
+static RTC_NOINIT_ATTR BlackboxRTC s_bbRtc;
+static const uint32_t kBBMagic = 0x424B5831UL;
+
 // ---- P1-1 教训候选（FGSE/Onus-lite）：候选 → 收魂证据 → 转正 ----
 struct Lesson { std::string text; uint8_t state; uint8_t hits; uint32_t ts; };
 static Lesson s_lessons[6];
@@ -113,7 +132,14 @@ static void note_activity_locked() {
 }
 
 static void enqueue_note_locked(uint8_t kind, const std::string& text) {
-  if (s_notes.size() >= 24) s_notes.pop_front();   // 积压保护：丢最旧
+  if (s_notes.size() >= 24) {
+    // 晨间整理链（kind7）不可丢：丢=云端拿到的行号素材与 apply 提交对不上。
+    // 溢出时优先挤掉最旧的非 kind7 条目，全是 kind7 才丢最旧（2026-12-21 审计 P2）
+    size_t victim = 0;
+    while (victim < s_notes.size() && s_notes[victim].first == 7) victim++;
+    if (victim < s_notes.size()) s_notes.erase(s_notes.begin() + (long)victim);
+    else s_notes.pop_front();
+  }
   s_notes.emplace_back(kind, text);
   note_activity_locked();
 }
@@ -216,7 +242,12 @@ std::string life_status_snapshot() {
 }
 
 std::string life_recall(const std::string& query, int maxChars) {
-  return memory.recallSmart(utf8_cut(query, 24), maxChars > 100 ? maxChars : 200, false);
+  // 尊重调用方的长度请求（schema 50..500；旧钳制把 <100 静默放大到 200，
+  // 云端明确要短召回省 token 时拿到的反而更长——2026-12-21 审计 P2）
+  int mc = maxChars;
+  if (mc < 50) mc = 50;
+  if (mc > 500) mc = 500;
+  return memory.recallSmart(utf8_cut(query, 24), mc, false);
 }
 
 bool life_remember(const std::string& fragment) {
@@ -266,12 +297,11 @@ std::string life_add_intent(const std::string& text) {
   for (size_t p; (p = t.find('\n')) != std::string::npos; ) t[p] = ' ';
   for (size_t p; (p = t.find('\r')) != std::string::npos; ) t[p] = ' ';
   if (t.length() < 6) return "未登记：目标太短";
-  {
-    std::lock_guard<std::mutex> g(s_snapMux);
-    if (!s_intentsSnap.empty() && s_intentsSnap.find(t) != std::string::npos) {
-      ESP_LOGI(TAG, "add_intent 去重：目标已在心里「%s」", t.c_str());
-      return "已在心里，未重复登记：「" + t + "」——不要再调用本工具，也不要重复已说过的话";
-    }
+  // 全状态精确查重（锁内）：旧快照子串匹配有两个洞——新目标是 done 目标子串时
+  // 漏过（云端拿到"已登记"但 addIntent 拒收）、新目标含旧目标时误拒（2026-12-21）
+  if (mind.goalTextExists(t)) {
+    ESP_LOGI(TAG, "add_intent 去重：目标已在心里「%s」", t.c_str());
+    return "已在心里，未重复登记：「" + t + "」——不要再调用本工具，也不要重复已说过的话";
   }
   enqueue_note(5, t);
   return "已登记目标：「" + t + "」";
@@ -285,10 +315,31 @@ std::string life_add_intent(const std::string& text) {
 // 云端回复落账（drain kind1）时按意图类校验是否写了 goal_update——写了=推进成功
 // （信任+愉悦），没写=空转（信任微降、情景记忆留痕）。写者：心跳（knock/drain）+
 // 协议任务（goal_update 置位），用独立小锁串行化
-static int s_sessionGoal = -1;       // 本会话围绕的目标下标；-1=非目标会话
-static bool s_sessionIsWork = false; // true=目标工作链（要求 goal_update 写回）
-static bool s_sessionWrote = false;  // 本会话内已见 goal_update 调用
+// 存目标**正文**而非下标：会话期间 MCP add_intent 入队落账/主人接受提案/满员挤位
+// 都会让 goals_[] 位移，下标结算会把账记到另一条目标头上（2026-12-21 审计 P2；
+// 结算时按正文重定位，目标已离场则不记账）
+static std::string s_sessionGoalText;    // 本会话围绕的目标正文；空=非目标会话
+static bool s_sessionIsWork = false;     // true=目标工作链（要求 goal_update 写回）
+static bool s_sessionWrote = false;      // 本会话内已见 goal_update 调用
 static std::mutex s_sessMux;
+// 晨间整理挂起窗口（行号保护）：云端调 night_review_context 拿到的是绝对行号，
+// 思考期间 A/B 通道继续记账、episodes 越过 EP_MAX+50 会触发淘汰重写=行号整体
+// 前移 → apply 按旧行号删错行（2026-12-21 审计 P2）。窗口=context 调用起 →
+// drain kind7 执行完；30 分钟兜底强落（云端拿素材后掉线不再 apply）
+static std::atomic<bool> s_reviewActive{false};
+static uint32_t s_reviewActiveMs = 0;
+
+// 按正文在当前目标表里重定位（结算用；找不到=-1，目标已被老化/移除）
+static int relocate_goal(const std::string& text) {
+  if (text.empty()) return -1;
+  int n = mind.activeGoalCount();
+  for (int s = 0; s < n; s++) {
+    int i = mind.activeGoalAt(s, n);
+    if (i < 0) continue;
+    if (mind.intent(i) == text) return i;
+  }
+  return -1;
+}
 
 void life_note_goal_update_seen() {
   std::lock_guard<std::mutex> g(s_sessMux);
@@ -325,16 +376,8 @@ std::string life_propose_goal(const std::string& text) {
   }
 }
 
-// 外部（面板/调试）声明"围绕第 idx 个目标"建立会话账
-bool life_goal_take(uint8_t idx) {
-  std::string t = mind.intent((int)idx);
-  if (t.empty()) return false;
-  std::lock_guard<std::mutex> g(s_sessMux);
-  s_sessionGoal = (int)idx;
-  s_sessionIsWork = true;
-  s_sessionWrote = false;
-  return true;
-}
+// life_goal_take 已删（2026-12-21 审计：全工程零调用死 API，且其"按下标建会话账"
+// 语义与会话账正文化改造冲突）
 
 // ---- 晨间反思（MCP night_review_* 后端）----
 std::string life_review_context(int lastN) {
@@ -343,6 +386,11 @@ std::string life_review_context(int lastN) {
   // 50K 门禁会让晨间整理在"跑了一整天之后"永远跳过。输出本身有 12KB 预算。
   if (heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < 20000)
     return "（整理素材获取跳过：内存紧张，稍后再试）";
+  // 行号保护窗口开启：素材里的绝对行号 → apply 提交之间不许淘汰重写
+  // （否则行号前移=删错行）；30 分钟兜底由心跳强落
+  s_reviewActive = true;
+  s_reviewActiveMs = (uint32_t)(esp_timer_get_time() / 1000LL);
+  memory.setRewriteSuspend(true);
   if (lastN < 10) lastN = 10;
   if (lastN > 60) lastN = 60;
   std::string out = memory.episodicNumberedTail(lastN);   // 内部 12KB 上限（+关系/总结仍留足堆余量）
@@ -520,9 +568,17 @@ static void lesson_candidate(const std::string& raw) {
     if (s_lessons[i].state == 1) return;   // 已转正：不降级
   }
   if (s_lessonN >= 6) {
-    int victim = 0;   // 先挤最老的候选，没有候选再挤最老的
+    // 挤最老的候选（state=0）；全转正才挤最老一条——victim 不分状态会让
+    // lessons[0] 的老转正项挡住比较、误删转正教训（2026-12-21 审计 P2）
+    int victim = -1;
     for (int i = 0; i < s_lessonN; i++)
-      if (s_lessons[i].state == 0 && s_lessons[i].ts < s_lessons[victim].ts) victim = i;
+      if (s_lessons[i].state == 0 &&
+          (victim < 0 || s_lessons[i].ts < s_lessons[victim].ts)) victim = i;
+    if (victim < 0) {
+      victim = 0;
+      for (int i = 1; i < s_lessonN; i++)
+        if (s_lessons[i].ts < s_lessons[victim].ts) victim = i;
+    }
     for (int k = victim; k < s_lessonN - 1; k++) s_lessons[k] = s_lessons[k + 1];
     s_lessonN--;
   }
@@ -768,6 +824,13 @@ static bool is_goal_accept(const std::string& t) {
         tail.find("?") != std::string::npos || tail.find("再") != std::string::npos ||
         tail.find("别") != std::string::npos || tail.find("不") != std::string::npos)
       continue;   // 疑问/拒绝/暂缓语义：不确认
+    // 前置否定同样拒绝（2026-12-21 审计 P1："不接受这个目标"命中短语子串而
+    // tail 干净 → 被判同意。查短语前 3 字（9B）内的否定词）
+    std::string head = t.substr(0, p);
+    std::string pre = head.substr(head.size() >= 9 ? head.size() - 9 : 0);
+    if (pre.find("不") != std::string::npos || pre.find("别") != std::string::npos ||
+        pre.find("没") != std::string::npos)
+      continue;
     return true;
   }
   return false;
@@ -930,7 +993,7 @@ static void try_soulmeet(uint32_t nowMs) {
     pend += "注意：上一次你没有写回，这次 goal_update 是硬性要求。";
   if (knock_and_pend(sanitize_utf8(utf8_cut(pend, 1200)))) {
     std::lock_guard<std::mutex> g(s_sessMux);
-    s_sessionGoal = gi;
+    s_sessionGoalText = text;   // 存正文（结算时重定位，防会话期间表位移记错对象）
     s_sessionIsWork = true;
     s_sessionWrote = false;
     s_smDay = tv.tm_yday;
@@ -1008,7 +1071,7 @@ static void drain_notes() {
       // （审计 2026-11-13：否则主人一句"你在干嘛"就会给目标记一次莫须有的失败）
       {
         std::lock_guard<std::mutex> g(s_sessMux);
-        s_sessionGoal = -1;
+        s_sessionGoalText.clear();
         s_sessionIsWork = false;
         s_sessionWrote = false;
         s_smIdleSettle = false;
@@ -1036,19 +1099,25 @@ static void drain_notes() {
       // 先在锁内快照会话账并清账，锁外再结算——锁序必须是 sess→intents（goal_update
       // 侧是 intents 释放后才拿 sess），锁内调 mind.goalBrief 会形成 ABBA 死锁
       {
-        int settleGoal = -1;
+        std::string settleText;
         bool settleWrote = false;
         {
           std::lock_guard<std::mutex> g(s_sessMux);
-          if (s_sessionIsWork && s_sessionGoal >= 0) {
-            settleGoal = s_sessionGoal;
+          if (s_sessionIsWork && !s_sessionGoalText.empty()) {
+            settleText = s_sessionGoalText;
             settleWrote = s_sessionWrote;
-            s_sessionGoal = -1;
+            s_sessionGoalText.clear();
             s_sessionIsWork = false;
           }
           s_sessionWrote = false;   // 任何普通回复都消费掉写回标记（防串到无关会话）
         }
-        if (settleGoal >= 0) {
+        if (!settleText.empty()) {
+          // 按正文重定位（表可能在会话期间位移/目标被移除——找不到就不记账）
+          int settleGoal = relocate_goal(settleText);
+          if (settleGoal < 0) {
+            memory.logEvent("event", "【目标离场】结算时目标已不在活跃表中：「" +
+                                         utf8_cut(settleText, 30) + "」。");
+          } else {
           std::string gtext, prog, next;
           if (mind.goalBrief(settleGoal, gtext, prog, next)) {
             // P0-1 学习进度记账：每次会话都算一次尝试，有写回才算一次进展
@@ -1080,6 +1149,7 @@ static void drain_notes() {
             }
             s_smIdleSettle = !settleWrote;   // 结算 → 魂会静态（同任务，下一拍读）
           }
+          }   // relocate 命中分支
         }
       }
       if (s_lastUserLen) {
@@ -1121,6 +1191,9 @@ static void drain_notes() {
       break;
     }
     case 7: { // 晨间整理（MCP night_review_apply 转发）：云 LLM 已判断，设备执行
+      // 整理是自进化写载体（删记忆/改情绪）——执行前先拍自我快照（12h 节流），
+      // 出问题可从面板 /api/snapshots 回滚（后悔药，2026-12-21 补移植）
+      laapSnapAll(false);
       std::string sec[4];
       size_t start = 0;
       for (int i = 0; i < 4; i++) {
@@ -1133,6 +1206,9 @@ static void drain_notes() {
       memory.applyTidyOps(sec[1]);            // 删低价值（内部日志输出删除数）
       int rr = memory.relationsApply(sec[2]); // 关系抽取（偏好|承诺|边界）
       if (sec[3].size() >= 8) memory.setSemantic(sec[3]);   // 新自我总结
+      // 行号保护窗口关闭：整理变更已执行完，恢复淘汰重写资格
+      s_reviewActive = false;
+      memory.setRewriteSuspend(false);
       ESP_LOGI(TAG, "晨间整理：情绪改 %d 条，关系 +%d 条，总结 %uB",
                mm, rr, (unsigned)sec[3].size());
       break;
@@ -1198,6 +1274,15 @@ static void life_task(void*) {
     mind.competeWorkspace();
     int rssi = wifi_rssi();
     mind.sense(imuMotionLevel(), rssi);        // 真实运动（QMI8658；未就绪内部惰性重试）
+    // R0 ESN 世界预测环（补移植）：动静/信号归一 0..1 → 预测下一拍 →
+    // 预测误差=惊讶度回注好奇（noteSurprise 此前零调用断供，2026-12-21 接回）
+    {
+      float rq = (rssi == 0) ? 0.5f : ((float)(-rssi) - 30.0f) / 60.0f;
+      if (rq < 0) rq = 0;
+      if (rq > 1) rq = 1;
+      r0.tick(imuMotionLevel(), rq);
+      mind.noteSurprise(r0.lastErr());
+    }
     float tempC = 0;
     if (s_tsens != nullptr) temperature_sensor_get_celsius(s_tsens, &tempC);
     mind.senseBody(tempC, rssi, nowMs, dtMin); // 主控 die 温（0=不可用）
@@ -1269,6 +1354,14 @@ static void life_task(void*) {
       }
     }
     // ---- P1/P2 日检：提案/候选教训过期（每天 4 点一次）----
+    // 晨间整理行号保护窗口的 30 分钟兜底：云端拿了素材但没来 apply（掉线/拒答）
+    // 时不许永久挂起淘汰重写
+    if (s_reviewActive && s_reviewActiveMs != 0 &&
+        nowMs - s_reviewActiveMs > 30UL * 60000UL) {
+      s_reviewActive = false;
+      memory.setRewriteSuspend(false);
+      ESP_LOGW(TAG, "晨间整理窗口 30 分钟未 apply，解除行号保护（淘汰重写恢复）");
+    }
     static int32_t s_houseDay = -1;
     if (time_ok()) {
       time_t nowT = time(nullptr);
@@ -1278,6 +1371,10 @@ static void life_task(void*) {
         s_houseDay = ht.tm_yday;
         int dp = mind.dropStaleProposals((uint32_t)nowT);
         int dl = lessons_expire((uint32_t)nowT);
+        // 目标老化（14/21/3 天规则）：begin 里的调用发生在 SNTP 之前（时钟未同步
+        // 必早退），这里是全工程唯一有效调用点（2026-12-21 审计 P1——此前整套
+        // 老化机制是死代码）。留痕由 takeGoalAgingLog 下一拍取走落情景记忆。
+        mind.dropStaleIntents((uint32_t)nowT);
         ESP_LOGI(TAG, "日检：提案过期 %d，候选教训过期 %d", dp, dl);
       }
     }
@@ -1485,6 +1582,22 @@ static void life_task(void*) {
       s_statusSnap = snap;
       s_intentsSnap = std::move(intentsNow);   // 目标表快照（MCP add_intent 去重读）
     }
+    // ---- 黑匣子喂狗：本拍结束，把"此刻在干什么"写进 RTC（跨重启保持）----
+    // R0 学习进度随拍节流落盘（2 分钟一次；预测连续性跨重启）
+    if ((s_beatNo % 12) == 0) r0.saveState();
+    {
+      uint8_t k = 255;
+      {
+        std::lock_guard<std::mutex> g(s_noteMux);
+        if (!s_notes.empty()) k = s_notes.back().first;
+      }
+      s_bbRtc.magic = kBBMagic;
+      s_bbRtc.beatNo = s_beatNo;
+      s_bbRtc.lastKind = k;
+      s_bbRtc.heapMin = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+      s_bbRtc.upSec = nowMs / 1000UL;
+      s_bbRtc.goalN = (uint32_t)mind.activeGoalCount();
+    }
   }
 }
 
@@ -1492,12 +1605,29 @@ static void life_task(void*) {
 // 启动：黑匣子 + SNTP + 心跳任务（boot 成功路径末调用）
 // ============================================================
 void life_start() {
+  // 黑匣子现场读取：上次异常重启前的 RTC 状态（拍号/最近活动/堆水位/运行时长）
+  BlackboxRTC bb = {};
+  bool hasBB = (s_bbRtc.magic == kBBMagic);
+  if (hasBB) {
+    bb = s_bbRtc;        // 先拷副本再清标志
+    s_bbRtc.magic = 0;   // 读后即清（正常重启不重复记）
+    ESP_LOGW(TAG, "[黑匣子] 现场可考：拍%lu 最近记账kind=%lu 堆最低块%uB 已运行%lus 目标%lu",
+             (unsigned long)bb.beatNo, (unsigned long)bb.lastKind,
+             (unsigned)bb.heapMin, (unsigned long)bb.upSec, (unsigned long)bb.goalN);
+  }
   if (const char* why = rst_reason_cn()) {
     ESP_LOGW(TAG, "[黑匣子] 上次重启原因: %s", why);
-    if (memory.count() > 0)
-      memory.logEvent("event",
-                      std::string("[黑匣子] 刚才发生了一次异常重启（") + why +
-                          "）。我可能丢了刚才说到一半的话。");
+    if (memory.count() > 0) {
+      std::string ev = std::string("[黑匣子] 刚才发生了一次异常重启（") + why + "）";
+      if (hasBB) {
+        char det[96];
+        snprintf(det, sizeof(det), "，崩溃前心跳拍%lu、堆最低块%uB、已运行%lus",
+                 (unsigned long)bb.beatNo, (unsigned)bb.heapMin, (unsigned long)bb.upSec);
+        ev += det;
+      }
+      ev += "。我可能丢了刚才说到一半的话。";
+      memory.logEvent("event", ev);
+    }
   }
   // P1-1 教训候选 / P2-1 作息直方图 / P2-2 身份连续性：装载持久状态
   lessons_load();
@@ -1505,8 +1635,13 @@ void life_start() {
   identity_load();
   s_bootCount++;
   identity_save();
-  // P2-4 自复制沙盒：随机种子（世代只存 RAM，重启归零=新沙盒）
+  // P2-4 自复制沙盒：随机种子。世代/基因组经 begin 内部的 loadState 从
+  // /mem/organism.txt 恢复（跨重启连续——旧注释"重启归零=新沙盒"与实现相反，
+  // 2026-12-21 审计修正；手动删该文件=开新沙盒）
   organism.begin((uint32_t)esp_random());
+  // R0 ESN 世界预测环：储备池固定种子重建 + 恢复读出层学习进度（身体直觉跨重启）
+  r0.begin();
+  r0.loadState();
   setenv("TZ", "CST-8", 1);
   tzset();
   // SNTP 必须延到心跳首拍再启：本函数在 app_main 里跑于 app.Initialize()（esp_netif

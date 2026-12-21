@@ -29,7 +29,7 @@ public:
   void begin();                       // 加载进化状态，世代+1
   void tick(float dtMin);             // PSI 心跳：需求随时间演化
   void onUserInteraction();           // 主人说话：社交/好奇释放
-  void onExpressed(bool success);     // 完成一次表达
+  // onExpressed 已删（2026-12-21 审计：表达改走云后无本地调用点）
   void onMonologue();                 // 独白也算"说了话"（满足度低于对话）
   void onDiscovery(float gain01);     // 发现新知（active inference，gain=新颖度 0..1）
 
@@ -58,7 +58,7 @@ public:
   uint16_t expN_[5] = {0, 0, 0, 0, 0};
 
   // ---- C1 全局门控广播 ----
-  float broadcastSalience(const char* kind, const std::string& text, float salience, bool writeBeat = true);
+  // broadcastSalience 已删（2026-12-21：零调用死代码，实际广播走 submitWorkspace）
   float lastBroadcastTh() const { return bcTh_; }
   std::string broadcastLine() const;
   uint32_t bcCount() const { return bcCount_; }
@@ -106,10 +106,11 @@ public:
   void dropIntent(int i);
   void dropStaleIntents(uint32_t nowTs);   // active>14 天→受阻；受阻>21 天→移除；done>3 天→移除
   void clearDoneGoals();                   // 完结目标出表（情景记忆已留痕）
-  void clearAllIntents();
   void resetEvolution();
   std::string intentsLine() const;         // 仅推进中（面板/persona 行，兼容旧格式）
   std::string goalContext() const;         // MCP goal_context：全量目标板
+  // 锁内精确查重（任意状态）：t 与目标正文互为包含=true。add_intent 去重用
+  bool goalTextExists(const std::string& t) const;
   // 写回：action 0=进展 1=下一步 2=受阻 3=完成；命中=正文全等或互为包含；statusOut 回填终态
   bool goalUpdate(const std::string& textOrPrefix, uint8_t action,
                   const std::string& note, uint8_t* statusOut = nullptr);
@@ -142,7 +143,7 @@ public:
   void senseBody(float tempC, int rssi, uint32_t upMs, float dtMin);
   void onVision(const std::string& description);   // 相机看见：世界模型记一笔"最近所见"
   bool onCloudEmotion(const std::string& moodKey); // D 通道：云情绪回灌（白名单，返回命中）
-  void onButtonPress();
+  // onButtonPress 已删（2026-12-21 审计：零调用死接口——按钮表达通道未建）
 
   // ---- 信任 ----
   float trust = 0.60f;

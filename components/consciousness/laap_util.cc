@@ -104,7 +104,7 @@ float bigram_coverage(const std::string& small, const char* bigp, size_t bigLen)
     total++;
     if (memmem(bigp, bigLen, pair.data(), pair.size()) != nullptr) hit++;
   }
-  return total >= 3 && hit * 10 >= total * 3 ? (float)hit / total : (total ? (float)hit / total : 0);
+  return total ? (float)hit / total : 0;   // 返回原始覆盖率（≥30% 门槛的判定由调用方按需做）
 }
 
 bool bigram_mostly_in(const std::string& small, const std::string& big) {

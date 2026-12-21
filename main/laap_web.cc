@@ -21,6 +21,7 @@
 #include "laap_rules.h"
 #include "laap_cognition.h"
 #include "laap_search.h"
+#include "laap_snap.h"
 #include "laap_util.h"
 
 #include "application.h"
@@ -339,10 +340,24 @@ static esp_err_t h_cfg_post(httpd_req_t* req) {
 // POST /api/rules：PC 直写行为规则（语音训练超长被截断时的兜底通道）。
 // body=规则文本（可多行，一行一条）；走 rules.apply 合并语义——相似行就地更新、
 // 新行追加、满 6 条替换最相近一条，绝不删未涉及项。返回当前完整规则表。
+// body 超出钳位上限时残余必须读干净——keep-alive 下残留字节会被 httpd 当
+// 下一个请求解析（2026-12-21 审计 P2）
+static void drain_body(httpd_req_t* req, int alreadyRead) {
+  char buf[256];
+  int64_t remaining = (int64_t)req->content_len - alreadyRead;
+  while (remaining > 0) {
+    int r = httpd_req_recv(req, buf,
+                           remaining > (int)sizeof(buf) ? (int)sizeof(buf) : (int)remaining);
+    if (r <= 0) break;
+    remaining -= r;
+  }
+}
+
 static esp_err_t h_rules_post(httpd_req_t* req) {
   std::string body;
   int remaining = req->content_len;
-  if (remaining > 1500) remaining = 1500;   // 规则表上限 6×160B，留足余量
+  bool clamped = false;
+  if (remaining > 1500) { remaining = 1500; clamped = true; }   // 规则表上限 6×160B，留足余量
   char buf[256];
   while (remaining > 0) {
     int r = httpd_req_recv(req, buf, remaining > (int)sizeof(buf) ? (int)sizeof(buf) : remaining);
@@ -350,6 +365,7 @@ static esp_err_t h_rules_post(httpd_req_t* req) {
     body.append(buf, r);
     remaining -= r;
   }
+  if (clamped) drain_body(req, 1500);
   if (body.empty()) {
     // 无 body + ?clear=1：整表清空（规则被语音截断写坏时的急救通道）
     char q[16];
@@ -401,7 +417,8 @@ static esp_err_t h_rules_post(httpd_req_t* req) {
 static esp_err_t h_skills_post(httpd_req_t* req) {
   std::string body;
   int remaining = req->content_len;
-  if (remaining > 1500) remaining = 1500;
+  bool clamped = false;
+  if (remaining > 1500) { remaining = 1500; clamped = true; }
   char buf[256];
   while (remaining > 0) {
     int r = httpd_req_recv(req, buf, remaining > (int)sizeof(buf) ? (int)sizeof(buf) : remaining);
@@ -409,6 +426,7 @@ static esp_err_t h_skills_post(httpd_req_t* req) {
     body.append(buf, r);
     remaining -= r;
   }
+  if (clamped) drain_body(req, 1500);
   if (body.empty()) return send_json(req, "{\"error\":\"empty body\"}");
   int n = 0;
   size_t pos = 0;
@@ -452,6 +470,26 @@ static esp_err_t h_proposals_post(httpd_req_t* req) {
   return send_json(req, out);
 }
 
+// GET /api/snapshots：自我快照清单；POST /api/snapshots?restore=<全局序号>：
+// 恢复到快照（0=semantic v1 … 全局顺序 = 文件序×3 + (v-1)，见 laap_snap.cc）。
+// 恢复会把当前状态备份到 .pre（后悔药的后悔药）。夜间整理链自动拍（12h 节流）
+static esp_err_t h_snapshots(httpd_req_t* req) {
+  if (req->method == HTTP_POST) {
+    char q[16] = {0};
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK &&
+        httpd_query_key_value(q, "restore", q, sizeof(q)) == ESP_OK) {
+      int idx = atoi(q);
+      bool ok = laap::laapSnapRestoreByIndex(idx);
+      ESP_LOGW(TAG, "面板恢复快照 idx=%d：%s", idx, ok ? "成功" : "失败");
+      return send_json(req, ok ? "{\"ok\":true,\"msg\":\"已恢复，建议重启设备完全生效\"}"
+                               : "{\"ok\":false,\"msg\":\"恢复失败（无此快照/盘满/校验拒绝）\"}");
+    }
+    return send_json(req, "{\"error\":\"use ?restore=<n>\"}");
+  }
+  return send_json(req, "{\"ok\":true,\"text\":\"" + laap::json_escape(laap::laapSnapListText()) +
+                            "\"}");
+}
+
 // ---------------- 启动（等 WiFi 拿到 IP 后开服） ----------------
 static void web_task(void*) {
   for (;;) {
@@ -460,7 +498,7 @@ static void web_task(void*) {
   }
   httpd_config_t conf = HTTPD_DEFAULT_CONFIG();
   conf.server_port = 8080;        // 80 留给配网模式（WifiConfigurationAp）
-  conf.max_uri_handlers = 12;
+  conf.max_uri_handlers = 13;
   conf.stack_size = 8192;
   conf.lru_purge_enable = true;
   if (httpd_start(&s_server, &conf) != ESP_OK) {
@@ -481,6 +519,8 @@ static void web_task(void*) {
       {.uri = "/api/rules", .method = HTTP_POST, .handler = h_rules_post},
       {.uri = "/api/skills", .method = HTTP_POST, .handler = h_skills_post},
       {.uri = "/api/proposals", .method = HTTP_POST, .handler = h_proposals_post},
+      {.uri = "/api/snapshots", .method = HTTP_GET, .handler = h_snapshots},
+      {.uri = "/api/snapshots", .method = HTTP_POST, .handler = h_snapshots},
   };
   for (auto& r : routes) httpd_register_uri_handler(s_server, &r);
   ESP_LOGI(TAG, "LAAP 面板就绪：http://%s:8080",

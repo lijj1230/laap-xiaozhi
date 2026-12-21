@@ -2,6 +2,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cerrno>
+#include <ctime>
 #include <sys/stat.h>
 #include <esp_log.h>
 #include <esp_heap_caps.h>
@@ -74,14 +75,28 @@ bool fs_write(const std::string& path, const std::string& content) {
   return fs_write_buf(path, content.data(), content.size());
 }
 
+// 写路径唯一收口：stdio 缓冲在 fclose 时才真正落盘——不查 fflush/ferror/fclose
+// 的话，分区写满（ENOSPC）会把"残缺 tmp 被成功 rename"当成功返回，静默替换
+// 掉原文件（审计 2026-12-21 P1：skills/rules/semantic 等小文件可被整份清空）。
+static bool fs_close_ok(FILE* f) {
+  bool ok = (fflush(f) == 0) && (ferror(f) == 0);
+  ok = (fclose(f) == 0) && ok;   // fclose 无论 fflush 成败都必须执行（防句柄泄漏）
+  return ok;
+}
+
 bool fs_write_buf(const std::string& path, const char* data, size_t len) {
   if (!s_mounted) return false;
   std::string tmp = MOUNT + path + ".tmp";
   FILE* f = fopen(tmp.c_str(), "wb");
   if (!f) { ESP_LOGE(TAG, "写失败(开tmp): %s", path.c_str()); return false; }
   size_t w = len ? fwrite(data, 1, len, f) : 0;
-  fclose(f);
-  if (w != len) { remove(tmp.c_str()); return false; }
+  bool ok = (w == len) && fs_close_ok(f);
+  if (!ok) {
+    remove(tmp.c_str());   // 落盘没确认成功：删残件，保住原文件
+    ESP_LOGE(TAG, "写失败(落盘校验): %s (写 %u/%u)", path.c_str(),
+             (unsigned)w, (unsigned)len);
+    return false;
+  }
   std::string dst = MOUNT + path;
   // 先试覆盖 rename（littlefs 的 rename 是原子替换），失败才 remove——
   // 缩掉"remove 与 rename 之间掉电=文件全丢"的窗口（审计 2026-10-05）
@@ -95,12 +110,25 @@ bool fs_append(const std::string& path, const std::string& line) {
   FILE* f = fopen((MOUNT + path).c_str(), "ab");
   if (!f) return false;
   size_t w = fwrite(line.data(), 1, line.size(), f);
-  fclose(f);
-  return w == line.size();
+  bool ok = (w == line.size()) && fs_close_ok(f);
+  if (!ok) ESP_LOGE(TAG, "追加失败(落盘校验): %s", path.c_str());
+  return ok;   // 失败可能留半行：由调用方残尾检查（fs_last_char）兜底
 }
 
 bool fs_remove(const std::string& path) {
   return s_mounted && remove((MOUNT + path).c_str()) == 0;
+}
+
+bool fs_rename(const std::string& from, const std::string& to) {
+  return s_mounted && rename((MOUNT + from).c_str(), (MOUNT + to).c_str()) == 0;
+}
+
+// 修改时刻（epoch 秒；不可得/无时钟语义返回 0——调用方按"时间不可考"处理）
+uint32_t fs_mtime(const std::string& path) {
+  if (!s_mounted) return 0;
+  struct stat st;
+  if (stat((MOUNT + path).c_str(), &st) != 0) return 0;
+  return (uint32_t)(st.st_mtime > 0 ? st.st_mtime : 0);
 }
 
 bool fs_exists(const std::string& path) {

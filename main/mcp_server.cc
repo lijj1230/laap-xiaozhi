@@ -329,29 +329,69 @@ void McpServer::AddUserOnlyTools() {
                     });
 }
 
-void McpServer::AddTool(std::unique_ptr<McpTool> tool) {
+McpTool* McpServer::AddTool(std::unique_ptr<McpTool> tool) {
     // Prevent adding duplicate tools
     if (std::find_if(tools_.begin(), tools_.end(), [&tool](const auto& existing) {
             return existing->name() == tool->name();
         }) != tools_.end()) {
         ESP_LOGW(TAG, "Tool %s already added", tool->name().c_str());
-        return;
+        return nullptr;
     }
 
     ESP_LOGI(TAG, "Add tool: %s%s", tool->name().c_str(), tool->user_only() ? " [user]" : "");
     tools_.push_back(std::move(tool));
+    return tools_.back().get();
 }
 
-void McpServer::AddTool(const std::string& name, const std::string& description,
+McpTool* McpServer::AddTool(const std::string& name, const std::string& description,
                         const PropertyList& properties, ToolCallback callback) {
-    AddTool(std::make_unique<McpTool>(name, description, properties, std::move(callback)));
+    auto tool = std::make_unique<McpTool>(name, description, properties, std::move(callback));
+    McpTool* raw = tool.get();
+    AddTool(std::move(tool));
+    return raw;   // 重名被去重时为 nullptr（调用方标注 run_off_main 前判空）
 }
 
-void McpServer::AddUserOnlyTool(const std::string& name, const std::string& description,
+McpTool* McpServer::AddUserOnlyTool(const std::string& name, const std::string& description,
                                 const PropertyList& properties, ToolCallback callback) {
     auto tool = std::make_unique<McpTool>(name, description, properties, std::move(callback));
     tool->set_user_only(true);
+    McpTool* raw = tool.get();
     AddTool(std::move(tool));
+    return raw;
+}
+
+// ---- 重工具 worker（审计 2026-12-21 P1）----
+// 上游把全部工具 Call 经 Schedule 放主事件循环执行；就地同步 HTTP 的搜索类工具
+// 会冻结主循环 8~30s = 上行音频停发（用户感知"对话假死"）。标记 run_off_main 的
+// 工具改在此低优先级任务执行；完成后仍走 ReplyResult→Application::SendMcpMessage
+// （内部 Schedule 回主任务）发送——协议 send 的线程契约不变。队列满=直接报错
+// 不排队（云端串行调用，2 深度足够）。
+void McpServer::EnsureToolWorker() {
+    if (tool_worker_queue_ != nullptr) return;
+    tool_worker_queue_ = xQueueCreate(2, sizeof(ToolWorkItem));
+    if (tool_worker_queue_ == nullptr) return;
+    if (xTaskCreate(ToolWorkerEntry, "mcp_worker", 8192, this, 1, nullptr) != pdPASS) {
+        vQueueDelete(tool_worker_queue_);
+        tool_worker_queue_ = nullptr;
+    }
+}
+
+void McpServer::ToolWorkerEntry(void* arg) {
+    static_cast<McpServer*>(arg)->ToolWorkerLoop();
+}
+
+void McpServer::ToolWorkerLoop() {
+    ToolWorkItem item;
+    for (;;) {
+        if (xQueueReceive(tool_worker_queue_, &item, portMAX_DELAY) != pdTRUE) continue;
+        auto result = item.tool->Call(item.arguments);
+        if (!result) {
+            ESP_LOGE(TAG, "tools/call(worker): %s", result.error().c_str());
+            ReplyError(item.id, result.error(), item.sender);
+            continue;
+        }
+        ReplyResult(item.id, *result, item.sender);
+    }
 }
 
 void McpServer::ParseMessage(const std::string& message, ResponseSender response_sender) {
@@ -490,14 +530,25 @@ void McpServer::ReplyResult(int id, const std::string& result,
 
 void McpServer::ReplyError(int id, int code, const std::string& message,
                            const ResponseSender& response_sender) {
-    std::string payload = "{\"jsonrpc\":\"2.0\",\"id\":";
-    payload += std::to_string(id);
-    payload += ",\"error\":{\"code\":";
-    payload += std::to_string(code);
-    payload += ",\"message\":\"";
-    payload += message;
-    payload += "\"}}";
-    SendResponse(payload, response_sender);
+    // message 经 cJSON 转义（原裸拼接：工具名含引号/反斜杠即破损整帧 JSON，
+    // 审计 2026-12-21 P2）
+    CJsonUniquePtr payload(cJSON_CreateObject());
+    CJsonUniquePtr error(cJSON_CreateObject());
+    if (payload == nullptr || error == nullptr) {
+        SendResponse("{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string(id) +
+                         ",\"error\":{\"code\":" + std::to_string(code) +
+                         ",\"message\":\"internal\"}}",
+                     response_sender);
+        return;
+    }
+    cJSON_AddStringToObject(payload.get(), "jsonrpc", "2.0");
+    cJSON_AddNumberToObject(payload.get(), "id", id);
+    cJSON_AddNumberToObject(error.get(), "code", code);
+    cJSON_AddStringToObject(error.get(), "message", message.c_str());
+    cJSON_AddItemToObject(payload.get(), "error", error.release());
+    CJsonStringUniquePtr json_str(cJSON_PrintUnformatted(payload.get()));
+    if (json_str == nullptr) return;
+    SendResponse(json_str.get(), response_sender);
 }
 
 void McpServer::ReplyError(int id, const std::string& message,
@@ -612,6 +663,20 @@ void McpServer::DoToolCall(int id, const std::string& tool_name, const cJSON* to
                        response_sender);
             return;
         }
+    }
+
+    // 重工具（搜索类）：分流到专用 worker 任务，不占主事件循环（审计 2026-12-21 P1）
+    if (tool->run_off_main()) {
+        EnsureToolWorker();
+        if (tool_worker_queue_ != nullptr) {
+            ToolWorkItem item{tool, std::move(arguments), id, std::move(response_sender)};
+            if (xQueueSend(tool_worker_queue_, &item, 0) == pdTRUE) {
+                return;
+            }
+        }
+        ESP_LOGW(TAG, "tools/call: worker busy or unavailable: %s", tool_name.c_str());
+        ReplyError(id, -32000, "Tool worker busy, retry later", response_sender);
+        return;
     }
 
     // Use main thread to call the tool

@@ -44,6 +44,27 @@ bool Cognition::loadEvolution() {
   n_.expression = grab("nEx", 0.35f);
   pleasure_     = grab("pl",  0.5f);
   trust         = grab("trust", 0.60f);   // M5：信任跨重启连续（关系是长期的）
+  // R3 预期精度跨重启连续（expEma/expN hex blob，30 字符）——expectEmaLoad/Blob
+  // 此前零调用=主人作息→预期应验率的慢学习每次重启归零（审计 2026-12-21 P2）
+  auto grabHex = [&](const char* k, uint8_t* out, int bytes) {
+    std::string pat = std::string("\"") + k + "\":\"";
+    size_t i = s.find(pat);
+    if (i == std::string::npos) return false;
+    i += pat.size();
+    for (int b = 0; b < bytes; b++) {
+      unsigned v = 0;
+      for (int nib = 0; nib < 2; nib++) {
+        char c = s[i + (size_t)b * 2 + nib];
+        if (c >= '0' && c <= '9') v = v * 16 + (unsigned)(c - '0');
+        else if (c >= 'a' && c <= 'f') v = v * 16 + (unsigned)(c - 'a' + 10);
+        else return false;
+      }
+      out[b] = (uint8_t)v;
+    }
+    return true;
+  };
+  uint8_t expb[15];
+  if (grabHex("expb", expb, 15)) expectEmaLoad(expb);
   savedN_ = n_; savedPl_ = pleasure_;
   return true;
 }
@@ -53,14 +74,20 @@ void Cognition::saveEvolution(bool force) {
   if (!force && !evoDirty_ && cycles_ - lastEvoSaveCycle_ < 96) return;
   evoDirty_ = false;
   lastEvoSaveCycle_ = cycles_;
-  // TODO(M2): evolution 快照（laapSnapMake 等价物）
-  char buf[256];
+  // R3 预期精度随进化态一起落盘（15B blob → 30 hex）
+  uint8_t expb[15];
+  expectEmaBlob(expb);
+  char expHex[31];
+  for (int i = 0; i < 15; i++) snprintf(expHex + i * 2, 3, "%02x", expb[i]);
+  char buf[352];
   snprintf(buf, sizeof(buf),
            "{\"gen\":%lu,\"cycles\":%lu,\"chats\":%lu,\"open\":%.3f,\"soc\":%.3f,\"sens\":%.3f,"
-           "\"nE\":%.3f,\"nC\":%.3f,\"nSo\":%.3f,\"nSe\":%.3f,\"nEx\":%.3f,\"pl\":%.3f,\"trust\":%.3f}",
+           "\"nE\":%.3f,\"nC\":%.3f,\"nSo\":%.3f,\"nSe\":%.3f,\"nEx\":%.3f,\"pl\":%.3f,\"trust\":%.3f,"
+           "\"expb\":\"%s\"}",
            (unsigned long)gen_, (unsigned long)cycles_, (unsigned long)chats_,
            openness_, sociability_, sensitivity_,
-           n_.energy, n_.curiosity, n_.social, n_.security, n_.expression, pleasure_, trust);
+           n_.energy, n_.curiosity, n_.social, n_.security, n_.expression, pleasure_, trust,
+           expHex);
   fs_write("/evolution.json", buf);   // laap_fs_write 内部 tmp+rename 原子写
   savedN_ = n_; savedPl_ = pleasure_;
 }
@@ -89,7 +116,9 @@ void Cognition::tick(float dtMin) {
     struct tm tmv; localtime_r(&now, &tmv); hour = tmv.tm_hour;
   }
   // 稳态化（active inference homeostasis）：增长×饱和因子(1-x)，平衡点 x*=g/(g+d)
-  float night = (hour >= 22 || hour < 7);
+  // hour=-1（时钟未同步）不算深夜——原写法 -1<7 恒真，无 NTP 时能量按夜间口径
+  // 衰减（审计 2026-12-21 P2）
+  float night = (hour >= 0) && (hour >= 22 || hour < 7);
   n_.energy     += (night ? 0.012f : 0.004f) * dtMin * (1.0f - n_.energy);
   n_.curiosity  += 0.008f * dtMin * (1.0f - n_.curiosity);
   n_.social     += 0.010f * dtMin * (1.0f - n_.social);
@@ -147,17 +176,7 @@ void Cognition::onUserInteraction() {
   lastUserMs = laap_millis();
 }
 
-void Cognition::onExpressed(bool success) {
-  n_.expression *= 0.35f;
-  n_.curiosity *= 0.85f;
-  n_.energy += 0.03f;
-  if (success) {
-    pleasure_ = pleasure_ * 0.7f + 0.3f * 0.85f;
-    valence_ = clampf(valence_ * 0.8f + 0.2f * 0.75f, 0.0f, 1.0f);
-  } else {
-    onError();
-  }
-}
+// onExpressed 已删（2026-12-21 审计：表达改走云后无本地调用点的死接口）
 
 void Cognition::onMonologue() {
   n_.curiosity *= 0.65f;
@@ -308,13 +327,7 @@ void Cognition::resetEvolution() {
   saveEvolution(true);
 }
 
-void Cognition::clearAllIntents() {
-  std::lock_guard<std::recursive_mutex> g(intentsMux_);
-  goalN_ = 0;
-  propN_ = 0;
-  fs_remove(INTENTS_PATH);
-  fs_remove("/mem/proposals.txt");
-}
+// clearAllIntents 已删（2026-12-21 审计：零调用死接口，逐条 drop 即可覆盖）
 
 // 归一化：截断+消毒+分隔符替换（与落盘格式互斥），正文匹配共用
 static std::string goal_norm(const std::string& raw) {
@@ -415,6 +428,20 @@ std::string Cognition::intentsLine() const {
   return s;
 }
 
+// 锁内精确查重：t 与任一目标正文（任意状态）互为包含即算已存在。
+// life_add_intent 旧实现用 ACTIVE 快照子串匹配——新目标是 done 目标的子串时
+// 漏过（云端拿到"已登记"但 addIntent 静默拒），新目标包含旧目标时误拒
+// （审计 2026-12-21 P2）
+bool Cognition::goalTextExists(const std::string& t) const {
+  std::lock_guard<std::recursive_mutex> g(intentsMux_);
+  if (t.empty()) return false;
+  for (int i = 0; i < goalN_; i++) {
+    const std::string& g = goals_[i].text;
+    if (g.find(t) != std::string::npos || t.find(g) != std::string::npos) return true;
+  }
+  return false;
+}
+
 std::string Cognition::goalContext() const {
   std::lock_guard<std::recursive_mutex> g(intentsMux_);
   if (goalN_ == 0) return "目标板为空。";
@@ -471,7 +498,11 @@ bool Cognition::goalUpdate(const std::string& textOrPrefix, uint8_t action,
       break;
     case 3:   // 完成
       if (gr.status != GST_DONE) { gr.status = GST_DONE; changed = true; }
-      if (!n.empty()) { gr.prog[0] = gr.prog[1]; gr.prog[1] = gr.prog[2]; gr.prog[2] = n; }
+      if (!n.empty()) {
+        gr.prog[0] = gr.prog[1]; gr.prog[1] = gr.prog[2]; gr.prog[2] = n;
+        changed = true;   // 已完成目标补结案 note 也要落盘（原漏置 → 环滚了账不存、
+                          // MCP 回 255 误导云端重试，审计 2026-12-21 P2）
+      }
       gr.next.clear();   // 已完成的目标不再挂"下一步"（目标板不显示陈旧计划）
       gr.lastWorked = (uint32_t)time(nullptr);
       break;
@@ -701,7 +732,7 @@ void Cognition::onError() {
   valence_ = clampf(valence_ * 0.88f, 0.0f, 1.0f);
 }
 
-void Cognition::onButtonPress() { n_.curiosity *= 0.8f; }
+// onButtonPress 已删（2026-12-21 审计：零调用死接口——按钮表达通道未建）
 
 void Cognition::sense(float motion, int rssi) {
   motionLevel = motion; rssiDb = rssi;
@@ -882,25 +913,8 @@ void Cognition::onNegativeFeedback(const char* src) {
   ESP_LOGI("laap_c3", "负反馈(%s) 表达增益→%.2f", src, negGain_);
 }
 
-float Cognition::broadcastSalience(const char* kind, const std::string& text, float salience, bool writeBeat) {
-  float dom = dominance();
-  float th = 0.62f - 0.12f * dom;
-  bcTh_ = th;
-  if (salience < th) {
-    ESP_LOGI("laap_bc", "%s %.2f<%.2f 未赢得", kind, salience, th);
-    // C1→C3 负反馈：被忽略的念头学会沉默（原版意识弹性来源；
-    // 抑制表达增益 ~90 分钟半衰回中，防"每次都想说"的锁死）
-    onNegativeFeedback("bc-denied");
-    return salience;
-  }
-  bcCount_++;
-  if (writeBeat) {
-    bcText_ = "[此刻占据注意的事] " + text + "\n（它刚赢得你的注意，可以自然影响此刻的语气与念头，不必刻意提起）";
-    lastBcMs_ = laap_millis();
-  }
-  ESP_LOGI("laap_bc", "%s %.2f>=%.2f 赢得广播", kind, salience, th);
-  return salience;
-}
+// broadcastSalience 已删（2026-12-21 审计：零调用死代码，与 competeWorkspace
+// 重复同一套阈值/负反馈/记账逻辑；实际广播全走 submitWorkspace→competeWorkspace）
 
 std::string Cognition::broadcastLine() const {
   return (lastBcMs_ && laap_millis() - lastBcMs_ < 1800000UL) ? bcText_ : std::string();

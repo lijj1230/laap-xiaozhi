@@ -309,7 +309,10 @@ void laap_register_consciousness_tools() {
                     return std::string(buf);
                 });
 
-    mcp.AddTool("self.web_search",
+    // 重工具标注：搜索是就地同步 HTTP（预算 8s+重试），放主任务执行会冻结主事件
+    // 循环=上行音频停发（审计 2026-12-21 P1）——改走 MCP worker 任务
+    auto* web_tool = mcp.AddTool(
+                "self.web_search",
                 "Search the web for NEWS / time-sensitive facts (free, unlimited, no key) "
                 "using Bing. For academic papers, theory, research and deep learning material "
                 "use self.paper_search instead — Bing is noisy for scholarly queries. If you "
@@ -324,8 +327,10 @@ void laap_register_consciousness_tools() {
                         return std::string("（搜索无结果或网络暂不可用，请凭已有知识回答）");
                     return hit;
                 });
+    if (web_tool != nullptr) web_tool->set_run_off_main(true);
 
-    mcp.AddTool("self.paper_search",
+    auto* paper_tool = mcp.AddTool(
+                "self.paper_search",
                 "Search ACADEMIC PAPERS from the device itself (Crossref, free, no key, no "
                 "quota). Use ENGLISH keywords (translate the topic yourself). Returns up to 3 "
                 "papers: title, first author, year, abstract snippet, DOI — ranked by "
@@ -341,6 +346,7 @@ void laap_register_consciousness_tools() {
                                            "Crossref 此刻不可用也可以凭已有知识写进展）");
                     return hit;
                 });
+    if (paper_tool != nullptr) paper_tool->set_run_off_main(true);
 
     ESP_LOGI(TAG, "意识 MCP 工具已注册（16 个）");
 }

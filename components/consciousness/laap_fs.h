@@ -24,8 +24,10 @@ bool fs_write(const std::string& path, const std::string& content);          // 
 bool fs_write_buf(const std::string& path, const char* data, size_t len);
 bool fs_append(const std::string& path, const std::string& line);            // 追加一行（含\n）
 bool fs_remove(const std::string& path);
+bool fs_rename(const std::string& from, const std::string& to);   // 快照轮换用
 bool fs_exists(const std::string& path);
 size_t fs_size(const std::string& path);
+uint32_t fs_mtime(const std::string& path);   // mtime epoch 秒（不可得=0）
 char fs_last_char(const std::string& path);   // 末字节（空/缺/未挂载=0）——残尾检查用，不整读文件
 
 }  // namespace laap

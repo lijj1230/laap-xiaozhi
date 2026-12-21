@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <vector>
 #include <mutex>
+#include <atomic>
 
 namespace laap {
 
@@ -19,9 +20,7 @@ public:
   // P1-2 目标工作事件：importance 固定较高并带目标标签（检索时按 goal 加权）
   void logGoalEvent(const char* role, const std::string& text, const std::string& goal);
   std::string recentContext(int maxChars);
-  std::string recentContextExcluding(int maxChars, const std::string& exclude);
-  // 近→远工作记忆里的 user/aris 对话轮（roles 并行输出：0=主人 1=它自己），远→近返回
-  int recentTurns(std::string* out, uint8_t* roles, int max) const;
+  // recentContextExcluding/recentTurns/clearAll 已删（2026-12-21 审计：零调用死接口）
 
   // 召回：关键词通道+关系事实，资源适配度调制深度（语义向量已删，MCP-first 简化）
   std::string recallSmart(const std::string& query, int maxChars, bool allowNet = true);
@@ -37,14 +36,15 @@ public:
   void rememberBoost(const std::string& fragment);       // 记忆强化（权重 +0.5，上限 5）
   std::string semantic() const;
   void setSemantic(const std::string& s);
-  std::string episodicTail(int n);
+  // 晨间整理行号保护窗口（laap_life 在 context→apply 之间置位）：挂起期间
+  // appendEpisodic 不触发权重淘汰重写，防绝对行号前移=apply 删错行
+  void setRewriteSuspend(bool v) { rewriteSuspend_.store(v, std::memory_order_relaxed); }
   // "12. {json}"（绝对行号）。maxBytes=内部堆输出上限，超出时丢最旧行
   // （面板/晨间整理可能一次要 300 行；不设上限时 std::string 增长需要连续
   //   大块内部内存——长会话后最大块仅 ~28KB，分配失败在 -fno-exceptions 下=abort）
   std::string episodicNumberedTail(int n, size_t maxBytes = 12000);
   void applyTidyOps(const std::string& opsJson);         // [{"n":行号,"op":"del"}] ≤12 条
   float noveltyOf(const std::string& text);              // 新颖度 0..1（-1=无法评估；关键词基线）
-  void clearAll();
   void onRestored();                                     // 快照恢复后对齐 RAM 计数
   void reloadWork();                                     // 从盘上末段重建工作环
 
@@ -62,6 +62,7 @@ private:
   void appendEpisodic(const char* role, const std::string& rawText,
                       uint8_t imp = 2, const std::string& goal = "");
   void rewriteEpisodicByScore();
+  std::atomic<bool> rewriteSuspend_{false};   // true=晨间整理窗口，挂起淘汰重写
 };
 
 extern MemorySystem memory;

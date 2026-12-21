@@ -72,10 +72,35 @@ void Protocol::SendAbortSpeaking(AbortReason reason) {
     SendText(message);
 }
 
+// JSON 字符串字面量转义（协议层本地实现——不依赖上层组件；裸拼接在文本含
+// 引号/反斜杠/控制符时破损整帧，上游公共缺口，2026-12-21 审计 P2 下沉修复）
+static std::string JsonEscape(const std::string& s) {
+    std::string o;
+    o.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': o += "\\\""; break;
+            case '\\': o += "\\\\"; break;
+            case '\n': o += "\\n"; break;
+            case '\r': o += "\\r"; break;
+            case '\t': o += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    snprintf(buf, sizeof(buf), "\\u%04X", c);
+                    o += buf;
+                } else {
+                    o += (char)c;
+                }
+        }
+    }
+    return o;
+}
+
 void Protocol::SendWakeWordDetected(const std::string& wake_word) {
-    std::string json = "{\"session_id\":\"" + session_id_ +
-                       "\",\"type\":\"listen\",\"state\":\"detect\",\"text\":\"" + wake_word +
-                       "\"}";
+    std::string json = "{\"session_id\":\"" + JsonEscape(session_id_) +
+                       "\",\"type\":\"listen\",\"state\":\"detect\",\"text\":\"" +
+                       JsonEscape(wake_word) + "\"}";
     SendText(json);
 }
 

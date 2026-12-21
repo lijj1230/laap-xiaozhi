@@ -664,17 +664,25 @@ void Application::InitializeProtocol() {
                 if (cJSON_IsString(text)) {
                     // LAAP 意识旁听 A①：主人说的话入记账队列（只入队不碰协议逻辑）
                     laap::life_note_user(text->valuestring);
+                    // 心声门铃回显不上屏：detect"（心声）"被服务端回显成 stt 时
+                    // 不是主人在说话，显示成用户气泡会误导（记忆侧由 life_note_user
+                    // 过滤；这里同步过滤显示——设计文档遗留项，2026-12-21 补）
+                    bool isKnockEcho =
+                        strncmp(text->valuestring, "（心声）", strlen("（心声）")) == 0 ||
+                        strncmp(text->valuestring, "（设备固件自动注入", 26) == 0;
                     std::vector<TextGlyph> glyphs;
                     uint8_t bpp = 0;
                     if (!TextGlyphPayload::Parse(root, glyphs, bpp)) {
                         glyphs.clear();
                     }
                     ESP_LOGI(TAG, ">> %s", text->valuestring);
-                Schedule([display, message = std::string(text->valuestring),
-                          glyphs = std::move(glyphs), bpp]() {
-                    display->AddTextGlyphs(glyphs, bpp);
-                    display->SetChatMessage("user", message.c_str());
-                });
+                if (!isKnockEcho) {
+                    Schedule([display, message = std::string(text->valuestring),
+                              glyphs = std::move(glyphs), bpp]() {
+                        display->AddTextGlyphs(glyphs, bpp);
+                        display->SetChatMessage("user", message.c_str());
+                    });
+                }
             }
         } else if (strcmp(type->valuestring, "llm") == 0) {
             auto emotion = cJSON_GetObjectItem(root, "emotion");

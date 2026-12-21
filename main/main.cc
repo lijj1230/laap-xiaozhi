@@ -64,12 +64,16 @@ extern "C" void app_main(void)
         return true;   // 已受理（成败细节心跳不可见，冷却照常计）
     });
 
-    // 注入息屏开关：闲置自动熄屏/活动恢复（立创板上游无板级息屏，心跳代管）
+    // 注入息屏开关：闲置自动熄屏/活动恢复（立创板上游无板级息屏，心跳代管）。
+    // 背光对象无线程契约——转主循环执行，与板级按键/主任务的背光操作串行化
+    // （2026-12-21 审计 P2：心跳任务直操有竞态）
     laap::life_set_screen([](bool on) {
-        auto* backlight = Board::GetInstance().GetBacklight();
-        if (backlight == nullptr) return;
-        if (on) backlight->RestoreBrightness();
-        else backlight->SetBrightness(0);
+        Application::GetInstance().Schedule([on]() {
+            auto* backlight = Board::GetInstance().GetBacklight();
+            if (backlight == nullptr) return;
+            if (on) backlight->RestoreBrightness();
+            else backlight->SetBrightness(0);
+        });
     });
 
     // 意识能力注册为 MCP 工具（xiaozhi.me 云端 LLM 经协议通道调用）

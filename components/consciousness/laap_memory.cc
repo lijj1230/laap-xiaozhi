@@ -83,10 +83,22 @@ static int parse_imp(const std::string& l) {
 }
 
 // 目标标签（仅目标工作事件有；无标签返回空）
+// 值结束扫描必须跳过 \" 转义对：目标含英文双引号时，裸 find('"') 取半截
+// 还带尾随反斜杠 → gtag 打分错位（2026-12-21 审计 P2）
+static size_t json_str_end(const std::string& l, size_t vs) {
+  size_t ve = vs;
+  while (ve < l.size()) {
+    if (l[ve] == '\\') { ve += 2; continue; }
+    if (l[ve] == '"') return ve;
+    ve++;
+  }
+  return std::string::npos;
+}
+
 static std::string parse_gtag(const std::string& l) {
   size_t gp = l.find("\"g\":\"");
   if (gp == std::string::npos) return "";
-  size_t vs = gp + 5, ve = l.find('"', vs);
+  size_t vs = gp + 5, ve = json_str_end(l, vs);
   if (ve == std::string::npos || ve == vs) return "";
   return sanitize_utf8(l.substr(vs, ve - vs));
 }
@@ -94,7 +106,7 @@ static std::string parse_gtag(const std::string& l) {
 static std::string parse_mood(const std::string& l) {
   size_t mp = l.find("\"m\":\"");
   if (mp == std::string::npos) return "";
-  size_t vs = mp + 5, ve = l.find('"', vs);
+  size_t vs = mp + 5, ve = json_str_end(l, vs);
   if (ve == std::string::npos) return "";
   return l.substr(vs, ve - vs);
 }
@@ -146,12 +158,18 @@ bool MemorySystem::begin() {
         size_t eol = pos;
         while (eol < len && buf[eol] != '\n') eol++;
         std::string ln(buf + pos, eol - pos);
+        pos = eol + 1;
+        // 空行/纯空白行：跳过不计数、顺手清掉（口径与 applyTidyOps/NumberedTail
+        // 的非空行一致——无条件 count_++ 会虚高、淘汰提前触发，审计 2026-12-21 P2）
+        std::string trim = ln;
+        while (!trim.empty() && (trim.front() == ' ' || trim.front() == '\r')) trim.erase(trim.begin());
+        while (!trim.empty() && (trim.back() == ' ' || trim.back() == '\r')) trim.pop_back();
+        if (trim.empty()) { changed = true; continue; }
         std::string clean = sanitize_utf8(ln);
         if (clean.size() != ln.size()) changed = true;
         out.add(clean);
         out.add("\n", 1);
         count_++;
-        pos = eol + 1;
       }
       if (changed) {
         if (out.ok) {
@@ -197,7 +215,10 @@ void MemorySystem::appendEpisodic(const char* role, const std::string& rawText,
     return;
   }
   count_++;
-  if (count_ > (uint32_t)EP_MAX + 50) rewriteEpisodicByScore();
+  // 晨间整理行号保护窗口（setRewriteSuspend）：素材行号 → apply 提交之间
+  // 不许重写，否则行号前移=云端按旧行号删错行（审计 2026-12-21 P2）
+  if (count_ > (uint32_t)EP_MAX + 50 && !rewriteSuspend_.load(std::memory_order_relaxed))
+    rewriteEpisodicByScore();
 }
 
 // ================= 权重淘汰（w×0.7 + 新鲜×0.3，丢最低分） =================
@@ -293,37 +314,8 @@ std::string MemorySystem::recentContext(int maxChars) {
   return out;
 }
 
-std::string MemorySystem::recentContextExcluding(int maxChars, const std::string& exclude) {
-  std::lock_guard<std::recursive_mutex> g(mux_);
-  std::string out;
-  for (int i = 0; i < workLen_ && (int)out.length() < maxChars; i++) {
-    int idx = (workHead_ - 1 - i + WORK_MAX * 2) % WORK_MAX;
-    if (!exclude.empty() && work_[idx].find(exclude) != std::string::npos) continue;
-    out = work_[idx] + "\n" + out;
-  }
-  return out;
-}
-
-int MemorySystem::recentTurns(std::string* out, uint8_t* roles, int max) const {
-  std::lock_guard<std::recursive_mutex> g(mux_);
-  int n = 0;
-  for (int i = workLen_ - 1; i >= 0 && n < max; i--) {
-    int idx = (workHead_ - 1 - i + WORK_MAX * 2) % WORK_MAX;
-    const std::string& e = work_[idx];
-    bool isUser = e.rfind("user:", 0) == 0;
-    bool isAris = e.rfind("aris:", 0) == 0;
-    if (!isUser && !isAris) continue;
-    out[n] = e.substr(e.find(':') + 1);
-    if (out[n].length() > 160) out[n] = utf8_cut(out[n], 160);
-    if (roles) roles[n] = isAris ? 1 : 0;
-    n++;
-  }
-  for (int a = 0, b = n - 1; a < b; a++, b--) {   // 翻转为远→近（对话时序）
-    std::swap(out[a], out[b]);
-    if (roles) std::swap(roles[a], roles[b]);
-  }
-  return n;
-}
+// recentContextExcluding / recentTurns 已删（2026-12-21 审计：零调用死接口，
+// recentContext 与 episodicNumberedTail 覆盖其场景；git 历史可找回）
 
 // ================= recallSmart（关键词通道+关系事实，资源适配度调制深度） =================
 std::string MemorySystem::recallSmart(const std::string& query, int maxChars, bool allowNet) {
@@ -350,7 +342,9 @@ std::string MemorySystem::recallSmart(const std::string& query, int maxChars, bo
 
   if (query.size() < 2) return rel;
   size_t allLen = 0;
-  char* all = fs_read_alloc(EP_PATH, 200 * 1024, allLen);
+  // 上限对齐 FILE_CAP（缓冲在 PSRAM）：旧 200KB 上限超限时保留的是文件**头部**=
+  // 最旧记录，恰好把最新记忆截在召回可见范围之外（审计 2026-12-21 P2）
+  char* all = fs_read_alloc(EP_PATH, FILE_CAP, allLen);
   if (all == nullptr) return rel;
 
   size_t pos = 0;
@@ -658,39 +652,8 @@ void MemorySystem::setSemantic(const std::string& s) {
   fs_write("/mem/semantic.txt", utf8_cut(sanitize_utf8(s), 400));
 }
 
-std::string MemorySystem::episodicTail(int n) {
-  std::lock_guard<std::recursive_mutex> g(mux_);
-  size_t allLen = 0;
-  char* all = fs_read_alloc(EP_PATH, FILE_CAP, allLen);
-  if (all == nullptr) return "[]";
-  std::deque<std::string> lines;   // 只保留末尾 n 行（整文件大串会撑爆内部堆）
-  size_t bytes = 0;
-  size_t pos = 0;
-  while (pos < allLen) {
-    size_t eol = pos;
-    while (eol < allLen && all[eol] != '\n') eol++;
-    std::string l(all + pos, eol - pos);
-    pos = eol + 1;
-    if (!l.empty()) {
-      std::string clean = sanitize_utf8(l);
-      bytes += clean.size() + 1;
-      lines.push_back(std::move(clean));
-      while ((int)lines.size() > n || bytes > 16000) {
-        bytes -= lines.front().size() + 1;
-        lines.pop_front();
-      }
-    }
-  }
-  heap_caps_free(all);
-  std::string out = "[";
-  bool first = true;
-  for (auto& l : lines) {
-    if (!first) out += ",";
-    out += l;
-    first = false;
-  }
-  return out + "]";
-}
+// episodicTail 已删（2026-12-21 审计：零调用死符号，被 episodicNumberedTail 取代；
+// 且其把残尾半截行直接拼进 "[...]" 会产出非法 JSON）
 
 std::string MemorySystem::episodicNumberedTail(int n, size_t maxBytes) {
   std::lock_guard<std::recursive_mutex> g(mux_);
@@ -698,8 +661,22 @@ std::string MemorySystem::episodicNumberedTail(int n, size_t maxBytes) {
   size_t allLen = 0;
   char* all = fs_read_alloc(EP_PATH, FILE_CAP, allLen);
   if (all == nullptr) return "";
+  // 号码口径 = 非空行（裁剪规则与下方 lineno/applyTidyOps 完全一致）。旧 '\n'
+  // 计数在文件含空行/纯空白行时 startNo 偏大 → 最新记忆被静默丢出面板与
+  // 晨间整理（2026-12-21 审计 P2，applyTidyOps 行号口径修复的同源残余）
   int total = 0;
-  for (size_t i = 0; i < allLen; i++) if (all[i] == '\n') total++;
+  {
+    size_t p2 = 0;
+    while (p2 < allLen) {
+      size_t e2 = p2;
+      while (e2 < allLen && all[e2] != '\n') e2++;
+      std::string l2(all + p2, e2 - p2);
+      while (!l2.empty() && (l2.front() == ' ' || l2.front() == '\r')) l2.erase(l2.begin());
+      while (!l2.empty() && (l2.back() == ' ' || l2.back() == '\r')) l2.pop_back();
+      if (!l2.empty()) total++;
+      p2 = e2 + 1;
+    }
+  }
   int startNo = total - n + 1;
   if (startNo < 1) startNo = 1;
   std::deque<std::string> tail;
@@ -825,16 +802,8 @@ float MemorySystem::noveltyOf(const std::string& text) {
 }
 
 
-void MemorySystem::clearAll() {
-  std::lock_guard<std::recursive_mutex> g(mux_);
-  fs_remove(EP_PATH);
-  fs_remove("/mem/semantic.txt");
-  fs_remove(REL_PATH);
-  fs_remove("/mem/intents.txt");
-  fs_remove("/mem/proposals.txt");
-  fs_remove("/mem/feedback.jsonl");
-  count_ = 0; workLen_ = 0; workHead_ = 0;
-}
+// MemorySystem::clearAll 已删（2026-12-21 审计：零调用死接口——批量清空走
+// 删除 conscious 分区文件后重启即可；防误触把自我一键清零）
 
 void MemorySystem::onRestored() {
   std::lock_guard<std::recursive_mutex> g(mux_);

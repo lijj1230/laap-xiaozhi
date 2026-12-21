@@ -35,7 +35,8 @@ void life_note_vision(const std::string& question, const std::string& descriptio
 // ---- D 通道：云情绪回灌（宿主 llm 消息的 emotion 字段，服务器侧情绪分析）----
 void life_note_cloud_emotion(const std::string& mood);
 
-// ---- 其余 MCP 工具接口（McpServer 回调在协议任务上下文调用）----
+// ---- 其余 MCP 工具接口（MCP 工具默认在主任务执行；标记 run_off_main 的
+//      重工具在 mcp_worker 任务执行——两者都只入队/读锁内快照，本接口集安全）----
 std::string life_status_snapshot();              // 意识状态 JSON（mutex 快照，无撕裂）
 std::string life_recall(const std::string& query, int maxChars);  // 关键词召回
 bool life_remember(const std::string& fragment); // 记忆强化（权重 +0.5）
@@ -47,11 +48,10 @@ std::string life_apply_rules(const std::string& rulesText);   // 合并语义；
 std::string life_add_intent(const std::string& text);         // 返回可读结果（含"已存在"）
 
 // ---- 意向内部通道：思考/整理只在内核留记录，不出声（2026-11-13 定案）----
-// goal_context/goal_update MCP 后端；goal_take 供外部（面板/会话）声明开始推进
+// goal_context/goal_update MCP 后端
 std::string life_goal_context();
 bool life_goal_update(const std::string& textOrPrefix, uint8_t action,
                       const std::string& note, uint8_t* statusOut);
-bool life_goal_take(uint8_t idx);
 void life_note_goal_update_seen();   // 内部：goal_update 调用后标记"本会话已写回"
 // P1-4 autotelic-lite：云端提案新目标（进提案区，主人确认后才入目标板）
 std::string life_propose_goal(const std::string& text);

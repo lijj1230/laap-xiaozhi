@@ -33,7 +33,10 @@ static void tls_free_shim(void* p) { free(p); }
 bool consciousness_init() {
   ESP_LOGI(TAG, "LAAP 意识组件初始化（纯本地+云注入）…");
   // 必须在任何 TLS 使用之前装上（云端 WS/搜索/视觉上传全受益）
-  mbedtls_platform_set_calloc_free(tls_calloc_pref_psram, tls_free_shim);
+  // 返回值未查=路由失败静默回落内部堆、28KB 碎片问题无声复发（审计 2026-12-21 P2）
+  if (mbedtls_platform_set_calloc_free(tls_calloc_pref_psram, tls_free_shim) != 0) {
+    ESP_LOGW(TAG, "mbedtls 分配器路由 PSRAM 失败——TLS 大块将回落内部堆");
+  }
   cfg.load();            // NVS → 配置（意识节奏等本地键）
   if (!memory.begin()) {
     ESP_LOGE(TAG, "conscious 分区挂载失败——记忆/技能/规则本次降级为不可持久");

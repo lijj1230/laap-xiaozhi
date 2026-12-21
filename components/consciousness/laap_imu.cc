@@ -39,6 +39,9 @@ bool imuInit() {
   if (s_ok) return true;
   if (s_dev == nullptr) {
     i2c_master_bus_handle_t bus = nullptr;
+    // 总线不存在≠器件故障：life_start 在 Board 构造之前，心跳首拍的首次 imuInit
+    // 必然走到这里（I2C1 由板级 InitializeI2c 稍后创建）——属预期空窗，
+    // 静默返回由惰性重试自愈（~10-20s 后成功），不打 ERROR 防启动日志噪音
     if (i2c_master_get_bus_handle(1, &bus) != ESP_OK || bus == nullptr) return false;
     i2c_device_config_t cfg = {};
     cfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
@@ -66,7 +69,9 @@ bool imuInit() {
   wr(REG_CTRL3, 0xD5);       // GYR 512dps 250Hz
   vTaskDelay(pdMS_TO_TICKS(30));
   uint8_t chk = 0;
-  if (rd(REG_CTRL7, &chk, 1) && chk != 0x03) {
+  // 回读校验：读失败与值不对都要拒绝就绪（原写法 rd 失败时短路跳过告警、
+  // 顺落 s_ok=true → IMU 假就绪、motion 通道永久 0 且失去惰性重试，审计 2026-12-21 P2）
+  if (!rd(REG_CTRL7, &chk, 1) || chk != 0x03) {
     ESP_LOGW(TAG, "CTRL7 回读 0x%02X != 0x03，配置未生效", chk);
     return false;
   }

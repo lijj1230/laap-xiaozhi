@@ -40,6 +40,10 @@ void LaapSkills::ensureLoadedLocked() {
     std::string trig = sanitize_utf8(ln.substr(0, b1));   // 盘上历史毒字节：装载时清洗
     std::string instr = sanitize_utf8((b2 != std::string::npos) ? ln.substr(b1 + 1, b2 - b1 - 1)
                                                                 : ln.substr(b1 + 1));
+    // 装载同口径重截（teach 写入是 30/90B，防盘上被带外改出的超长行在 save 时
+    // snprintf 截断产生 UTF-8 半字节污染——审计 2026-12-21 P2）
+    trig = utf8_cut(trig, 30);
+    instr = utf8_cut(instr, 90);
     uint16_t hits = 0;
     if (b2 != std::string::npos) hits = (uint16_t)atoi(ln.substr(b2 + 1).c_str());
     if (trig.empty() || instr.empty()) continue;
@@ -54,7 +58,7 @@ void LaapSkills::ensureLoadedLocked() {
   }
 }
 
-void LaapSkills::save() {
+bool LaapSkills::save() {
   // 原子写（laap_fs_write 内部 tmp+rename）：掉电不丢技能库
   std::string content;
   char row[256];
@@ -62,7 +66,11 @@ void LaapSkills::save() {
     snprintf(row, sizeof(row), "%s|%s|%u\n", s_[i].trig.c_str(), s_[i].instr.c_str(), (unsigned)s_[i].hits);
     content += row;
   }
-  if (!fs_write(SKILLS_PATH, content)) ESP_LOGE(TAG, "技能落盘失败");
+  if (!fs_write(SKILLS_PATH, content)) {
+    ESP_LOGE(TAG, "技能落盘失败");
+    return false;
+  }
+  return true;
 }
 
 int LaapSkills::find(const std::string& trigger) const {
@@ -93,8 +101,9 @@ bool LaapSkills::teach(const std::string& trigger, const std::string& instructio
     }
     s_[n_++] = {trig, instr, 0};
   }
-  save();
-  return true;
+  // 返回真实持久化结果（2026-12-21 审计 P2：save 失败仍 true=重启即丢而云端
+  // 无从感知）；调用方文案需提示 false=未落盘、勿盲目重试（盘满重试无益）
+  return save();
 }
 
 void LaapSkills::hit(const std::string& userText) {

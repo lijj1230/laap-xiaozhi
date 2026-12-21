@@ -33,7 +33,7 @@ private:
   // 协议任务（可能读）并发；std::string 成员无锁并发读写=堆损坏
   std::mutex mux_;
   void ensureLoadedLocked();
-  void save();
+  bool save();   // false=落盘失败（盘满/IO），调用方决定是否告警
   int find(const std::string& trigger) const;
 };
 

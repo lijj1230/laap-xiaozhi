@@ -16,7 +16,8 @@
 #include "cJSON.h"   // Crossref JSON 解析（managed espressif__cjson）
 
 static const char* TAG = "laap_search";
-static const int SEARCH_BUDGET_MS = 8000;   // 协议任务阻塞上限（MCP 工具同步等结果）
+static const int SEARCH_BUDGET_MS = 8000;   // 读 body 阶段预算（调用任务阻塞上限；
+                                            // 连接阶段另有独立 connect 超时兜底）
 static const uint32_t HEAP_FLOOR = 20000;   // TLS 握手内部堆底线（2026-10-11 再标定：长会话后
                                             // 最大内部块会跌到 28KB——30K 门禁在带会话运行 1 小时后
                                             // 把搜索全挡（"用不了"）；mbedtls 大块已路由 PSRAM，
@@ -40,10 +41,15 @@ static uint32_t now_ms() { return (uint32_t)(esp_timer_get_time() / 1000LL); }
 static bool http_get_buf(const std::string& url, int32_t budgetMs, char* body, int bodyMax,
                          int& bodyLen) {
   std::string cur = url;
+  uint32_t t0 = now_ms();
   for (int hop = 0; hop < 3; hop++) {
+    // 总预算检查（含连接/重定向阶段）：timeout_ms 是逐操作超时，不设总闸时
+    // DNS+connect+headers 各吃满可把阻塞叠到 ~3×budget（2026-12-21 审计 P2）
+    if ((int32_t)(now_ms() - t0) > budgetMs) return false;
     esp_http_client_config_t conf = {};
     conf.url = cur.c_str();
-    conf.timeout_ms = (int)budgetMs;
+    // 连接/头阶段用短超时（4s/操作）；body 读取前再恢复全预算
+    conf.timeout_ms = 4000;
     conf.buffer_size = 4096;
     conf.keep_alive_enable = false;
     conf.crt_bundle_attach = esp_crt_bundle_attach;   // 全局 CA bundle（缺这行=mbedtls 拒建链，M6 实测）
@@ -60,6 +66,7 @@ static bool http_get_buf(const std::string& url, int32_t budgetMs, char* body, i
       esp_http_client_cleanup(hc);
       return false;
     }
+    esp_http_client_set_timeout_ms(hc, (int)budgetMs);   // body 阶段恢复全预算
     esp_http_client_fetch_headers(hc);
     int code = esp_http_client_get_status_code(hc);
     if (code >= 300 && code < 400) {   // 重定向：取 Location 换 URL 重来
@@ -88,7 +95,7 @@ static bool http_get_buf(const std::string& url, int32_t budgetMs, char* body, i
     bodyLen = 0;
     char buf[2048];
     int n;
-    uint32_t t0 = now_ms();
+    uint32_t tr = now_ms();
     while ((n = esp_http_client_read(hc, buf, sizeof(buf))) > 0) {
       if (bodyLen + n > bodyMax) {
         memcpy(body + bodyLen, buf, bodyMax - bodyLen);
@@ -97,7 +104,7 @@ static bool http_get_buf(const std::string& url, int32_t budgetMs, char* body, i
       }
       memcpy(body + bodyLen, buf, n);
       bodyLen += n;
-      if ((int32_t)(now_ms() - t0) > budgetMs) break;
+      if ((int32_t)(now_ms() - tr) > budgetMs) break;
     }
     esp_http_client_close(hc);
     esp_http_client_cleanup(hc);
@@ -122,9 +129,12 @@ static std::string url_encode(const std::string& q) {
 }
 
 // ---- HTML 内联标签剥离（<h2><strong>标题</strong></h2> → 标题）----
-static void strip_tags(const char* s, size_t n, std::string& out) {
+// maxOut=输出字节上限：畸形页的 <h2→</h2> 距离不受控（反爬页/JS 模板假块），
+// 无上限会把数十 KB 灌进 std::string（>1KB 分配虽路由 PSRAM，但 PSRAM 满时
+// 会回落内部堆——必须硬顶，审计 2026-12-21 P2）
+static void strip_tags(const char* s, size_t n, std::string& out, size_t maxOut) {
   bool intag = false;
-  for (size_t i = 0; i < n; i++) {
+  for (size_t i = 0; i < n && out.size() < maxOut; i++) {
     char c = s[i];
     if (c == '<') { intag = true; continue; }
     if (c == '>') { intag = false; continue; }
@@ -176,9 +186,11 @@ static std::string extract_bing_items(const char* body, int len, const std::stri
     const char* blockEnd = find_in(h2, end, "</li>", 5);
     if (!blockEnd) blockEnd = end;          // 无闭合：以文末为界
     const char* h2e = find_in(h2, blockEnd, "</h2>", 5);
-    if (!h2e) continue;
+    // 假 <h2（脚本模板）到真 </h2> 距离 >4KB：非正常结果块，灌进解析只会
+    // 产出垃圾长文本（strip_tags 有上限但垃圾本身无意义）——直接跳过
+    if (!h2e || (h2e - h2) > 4096) continue;
     std::string title;
-    strip_tags(h2, h2e - h2, title);
+    strip_tags(h2, h2e - h2, title, 4096);
     restore_entities(title);
     // 摘要：块内最长的 <p>（首个常是站点简介；带数据的正文在后面的段落）
     std::string desc, cand;
@@ -187,9 +199,9 @@ static std::string extract_bing_items(const char* body, int len, const std::stri
       const char* pp = find_in(sp, blockEnd, "<p", 2);
       if (!pp) break;
       const char* pe = find_in(pp, blockEnd, "</p>", 4);
-      if (!pe) break;
+      if (!pe || (pe - pp) > 4096) break;
       cand.clear();
-      strip_tags(pp, pe - pp, cand);
+      strip_tags(pp, pe - pp, cand, 4096);
       if (cand.size() > desc.size()) desc = cand;
       sp = pe + 4;
     }
@@ -302,6 +314,9 @@ std::string LaapSearch::search(const std::string& query, int maxHit, int maxLen)
   free(body);
   if (out.empty()) ESP_LOGW(TAG, "%s | 页头: %s", lastError.c_str(), head.c_str());
   else ESP_LOGI(TAG, "搜索「%s」→ %uB", query.c_str(), (unsigned)out.size());
+  // 出口统一裁剪（每条 ≤300B 但分隔符+条目数会让总长超 maxLen 一条的量——
+  // 与 searchPapers 同口径，审计 2026-12-21 P2）
+  if ((int)out.size() > maxLen) out = utf8_cut(out, maxLen);
   return out;
 }
 
@@ -379,10 +394,11 @@ std::string LaapSearch::searchPapers(const std::string& query, int maxPapers, in
         std::string abs;
         cJSON* ab = cJSON_GetObjectItem(it, "abstract");
         if (cJSON_IsString(ab) && ab->valuestring) {
-          // JATS XML 标签剥除（<jats:p>…</jats:p> 等只留正文）
+          // JATS XML 标签剥除（<jats:p>…</jats:p> 等只留正文）；8KB 硬顶防超长
+          // 摘要在内部堆拼大串（最终只用 220B，多剥无益）
           std::string clean;
           bool inTag = false;
-          for (const char* p = ab->valuestring; *p; p++) {
+          for (const char* p = ab->valuestring; *p && clean.size() < 8192; p++) {
             if (*p == '<') inTag = true;
             else if (*p == '>') inTag = false;
             else if (!inTag) clean += *p;
