@@ -8,6 +8,8 @@
 // ============================================================
 #include <esp_http_server.h>
 #include <esp_log.h>
+#include <esp_timer.h>
+#include <esp_ota_ops.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
@@ -86,12 +88,26 @@ pre{white-space:pre-wrap;word-break:break-all;font-size:12.5px;line-height:1.5;m
 <div class="actions"><button onclick="acceptProp()">接受最新提案</button><button class="ghost" onclick="dropProp()">删最新提案</button><button class="ghost" onclick="clearProps()">清空全部提案</button><span id="propmsg" class="ok"></span></div></section>
 <section class="card wide"><h2>最近记忆（对话 / 事件 / 看见）</h2><pre id="chat"></pre></section>
 <section class="card wide"><h2>技能 · 规则</h2><pre id="prompt"></pre></section>
+<section class="card wide"><h2>固件更新（本地上传，无需电脑）</h2>
+<div class="actions"><input id="fwfile" type="file" accept=".bin" style="flex:1"><button onclick="upOta()">上传并刷写</button><span id="otamsg" class="ok"></span></div>
+<div style="font-size:12px;color:#8b93a3;margin-top:4px">选 .bin → 流式写入备用分区 → 镜像校验通过才切分区并重启；失败不影响当前固件</div>
+</section>
 </div></div>
 <script>
 const $=id=>document.getElementById(id);
 const esc=t=>String(t??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const MOOD={happy:'😊 开心',curious:'🤔 好奇',calm:'😌 平静',excited:'✨ 兴奋',lonely:'😔 孤独',anxious:'😟 焦虑',tired:'😪 疲惫'};
 async function j(u,o){const r=await fetch(u,o);return await r.text()}
+async function upOta(){
+  const f=$('fwfile').files[0];
+  if(!f){$('otamsg').textContent='先选 .bin 文件';return}
+  if(!confirm('刷写 '+f.name+'（'+(f.size/1048576).toFixed(2)+'MB）？校验通过后设备自动重启'))return;
+  $('otamsg').textContent='上传烧写中…（约半分钟，勿断开 WiFi）';
+  try{
+    const r=await fetch('/api/ota?size='+f.size,{method:'POST',body:f});
+    $('otamsg').textContent=await r.text();
+  }catch(e){$('otamsg').textContent='失败：'+e}
+}
 function row(k,v){const lv=esc(v);return lv.length>14
  ?'<div class="row blk"><span class="k">'+esc(k)+'</span><span class="v">'+lv+'</span></div>'
  :'<div class="row"><span class="k">'+esc(k)+'</span><span class="v">'+lv+'</span></div>'}
@@ -490,6 +506,51 @@ static esp_err_t h_snapshots(httpd_req_t* req) {
                             "\"}");
 }
 
+// POST /api/ota?size=<字节数>：body=固件 bin 原始字节，流式写"另一个" OTA 分区。
+// esp_ota_end 做镜像校验（magic/分段/hash），失败不切分区不重启；成功 set_boot
+// + 2 秒后重启。家里没电脑时手机浏览器即可刷固件（2026-12-21）
+static esp_err_t h_ota_post(httpd_req_t* req) {
+  char q[24] = {0};
+  size_t total = 0;
+  if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
+    char v[16] = {0};
+    if (httpd_query_key_value(q, "size", v, sizeof(v)) == ESP_OK)
+      total = (size_t)strtoul(v, nullptr, 10);
+  }
+  if (total < 100000 || total > 3900000)   // OTA 槽 0x3F0000≈3.9MB，钳位防溢
+    return send_json(req, "{\"error\":\"size 参数缺失或超限（100KB..3.9MB）\"}");
+  const esp_partition_t* part = esp_ota_get_next_update_partition(nullptr);
+  if (part == nullptr) return send_json(req, "{\"error\":\"无可用 OTA 分区\"}");
+  esp_ota_handle_t handle = 0;
+  if (esp_ota_begin(part, total, &handle) != ESP_OK)
+    return send_json(req, "{\"error\":\"esp_ota_begin 失败（分区忙/空间不足）\"}");
+  char buf[4096];
+  size_t got = 0;
+  int64_t t0 = esp_timer_get_time();
+  while (got < total) {
+    int r = httpd_req_recv(req, buf, sizeof(buf));
+    if (r <= 0) {
+      esp_ota_abort(handle);
+      return send_json(req, "{\"error\":\"传输中断\"}");
+    }
+    if (esp_ota_write(handle, buf, r) != ESP_OK) {
+      esp_ota_abort(handle);
+      return send_json(req, "{\"error\":\"写入分区失败\"}");
+    }
+    got += (size_t)r;
+  }
+  if (esp_ota_end(handle) != ESP_OK)
+    return send_json(req, "{\"error\":\"镜像校验失败——未切换分区，当前固件未受影响\"}");
+  if (esp_ota_set_boot_partition(part) != ESP_OK)
+    return send_json(req, "{\"error\":\"设置启动分区失败\"}");
+  int ms = (int)((esp_timer_get_time() - t0) / 1000);
+  ESP_LOGW(TAG, "本地 OTA：%uB 写入 %s（%dms），2 秒后重启", (unsigned)got, part->label, ms);
+  send_json(req, "{\"ok\":true,\"msg\":\"烧写完成，2 秒后自动重启\"}");
+  vTaskDelay(pdMS_TO_TICKS(2000));
+  esp_restart();
+  return ESP_OK;
+}
+
 // ---------------- 启动（等 WiFi 拿到 IP 后开服） ----------------
 static void web_task(void*) {
   for (;;) {
@@ -498,7 +559,7 @@ static void web_task(void*) {
   }
   httpd_config_t conf = HTTPD_DEFAULT_CONFIG();
   conf.server_port = 8080;        // 80 留给配网模式（WifiConfigurationAp）
-  conf.max_uri_handlers = 13;
+  conf.max_uri_handlers = 14;
   conf.stack_size = 8192;
   conf.lru_purge_enable = true;
   if (httpd_start(&s_server, &conf) != ESP_OK) {
@@ -521,6 +582,7 @@ static void web_task(void*) {
       {.uri = "/api/proposals", .method = HTTP_POST, .handler = h_proposals_post},
       {.uri = "/api/snapshots", .method = HTTP_GET, .handler = h_snapshots},
       {.uri = "/api/snapshots", .method = HTTP_POST, .handler = h_snapshots},
+      {.uri = "/api/ota", .method = HTTP_POST, .handler = h_ota_post},
   };
   for (auto& r : routes) httpd_register_uri_handler(s_server, &r);
   ESP_LOGI(TAG, "LAAP 面板就绪：http://%s:8080",
