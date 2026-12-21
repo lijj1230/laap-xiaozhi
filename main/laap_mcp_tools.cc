@@ -253,7 +253,9 @@ void laap_register_consciousness_tools() {
                 "tidy_ops: JSON array like [{\"n\":12,\"op\":\"del\"}] — delete ONLY clearly "
                 "worthless or duplicate lines, at most 12. relation_lines: one "
                 "'偏好|…' / '承诺|…' / '边界|…' per line about the owner. summary: a new "
-                "self-summary, max 60 chars.",
+                "self-summary, max 60 chars. If the context began with a 整理约束 note "
+                "(poor recent goal success rate), the device will silently drop mood_lines "
+                "and tidy_ops — submit only relation_lines and summary.",
                 PropertyList({Property("mood_lines", kPropertyTypeString, std::string(""))
                                   .SetMaxLength(400),
                               Property("tidy_ops", kPropertyTypeString, std::string(""))

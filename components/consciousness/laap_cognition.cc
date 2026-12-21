@@ -941,6 +941,15 @@ std::string Cognition::metaLine(bool calm) const {
   return parts;
 }
 
+// P1-1（Metacognition-lite）：预期命中率的客观统计外化。2611.31228/2612.22939：
+// 模型自报置信度 AUROC≈0.5 不可信，历史命中率注入提示词才有效。
+int Cognition::expHitPercent() const {
+  float ema = 0;
+  int n = 0;
+  for (int i = 1; i <= EXP_WORLD_QUIET; i++) if (expN_[i]) { ema += expEma_[i]; n++; }
+  return n ? (int)(ema / n * 100.0f) : -1;
+}
+
 // ================= P0-4 C1 工作空间竞争（GWT-lite）=================
 // 与原 broadcastSalience 的分工：显著事件先 submit，每拍 compete 一次；
 // 只有赢家进入 bcText_（云端快照可读），焦点切换数就是可观测的"点火率"。

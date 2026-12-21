@@ -63,6 +63,7 @@ public:
   std::string broadcastLine() const;
   uint32_t bcCount() const { return bcCount_; }
   std::string metaLine(bool calm = false) const;
+  int expHitPercent() const;   // P1-1：预期命中 EMA 均值×100（外部统计外化用；无样本=-1）
 
   // ---- P0-4 C1 工作空间竞争（GWT-lite）----
   // 候选（预期落空/目标停滞/教训/感知）先入 4 格工作空间，每拍竞争一次：

@@ -122,6 +122,36 @@ static uint32_t s_bootCount = 0;
 static int s_smFailStreak = 0;            // 连续魂会空转次数：≥2 时降频到 8h
 static std::string s_councilLine;         // 最近一次魂议结论（快照可读）
 
+// ---- P1-1/P1-2 元认知统计（MUSE-lite：历史统计外化，非自报；RAM 近期语义）----
+static uint32_t s_smTotal = 0;            // 目标工作会话总数（结算口径）
+static uint32_t s_smIdleN = 0;            // 其中空转数
+static int s_refuteStreak = 0;            // 教训被连续反证次数（≥2=在用错误经验自改）
+
+static std::string metacog_line() {
+  char b[160];
+  int off = 0;
+  int hit = mind.expHitPercent();
+  if (hit < 0) {
+    off = snprintf(b, sizeof(b), "预期命中无样本");
+  } else {
+    off = snprintf(b, sizeof(b), "预期命中%d%%", hit);
+  }
+  if (s_smTotal && off > 0 && off < (int)sizeof(b))
+    off += snprintf(b + off, sizeof(b) - off, " 目标推进%u/%u",
+                    (unsigned)(s_smTotal - s_smIdleN), (unsigned)s_smTotal);
+  if (s_smFailStreak && off > 0 && off < (int)sizeof(b))
+    off += snprintf(b + off, sizeof(b) - off, " 连续空转%d", s_smFailStreak);
+  return off > 0 ? std::string(b, off) : std::string();
+}
+
+// true=允许自改（晨间整理的删记忆/改情绪）。冷启动样本不足放行；
+// 教训连翻 2 次=当前行为依据有问题；成事率<50%=别再动自己的记忆。
+static bool metacog_gate() {
+  if (s_smTotal < 3) return true;
+  if (s_refuteStreak >= 2) return false;
+  return (s_smTotal - s_smIdleN) * 2 >= s_smTotal;
+}
+
 // ---- P0-5 心跳相位/占空比（TDM-lite）：微 epoch + 工作耗时 EMA ----
 static uint32_t s_beatNo = 0;
 static float s_workEmaMs = 5.0f;
@@ -405,6 +435,11 @@ std::string life_review_context(int lastN) {
   if (lastN < 10) lastN = 10;
   if (lastN > 60) lastN = 60;
   std::string out = memory.episodicNumberedTail(lastN);   // 内部 12KB 上限（+关系/总结仍留足堆余量）
+  // P1-2 元认知门控（MUSE-lite）：自我状态不佳时约束本次整理"只增不删"——
+  // 成事率低/教训连翻=当前经验不可信，用它删记忆是自改翻车的经典路径
+  if (!metacog_gate())
+    out = "【整理约束】设备侧统计显示自我状态不佳（目标成事率低或教训被连续反证），"
+          "本次禁止提交 tidy_ops 与 mood_lines（删记忆/改情绪），只可新增 relation_lines 与 summary。\n" + out;
   std::string rel = memory.relationsText();
   if (!rel.empty()) out += "\n【关系记忆】\n" + rel;
   std::string sem = memory.semantic();
@@ -459,8 +494,34 @@ static bool inject_say(const std::string& deviceSay) {
   uint32_t nowMs = (uint32_t)(esp_timer_get_time() / 1000LL);
   if (s_lastInjectMs != 0 && nowMs - s_lastInjectMs < cfg.expressCdMin * 60000UL)
     return false;
+  // P1-3 会话预算（OpenLife-lite 代谢经济性）：每次注入=一次云会话。
+  // 各通道冷却已限常态流量（表达 30min/提醒 60min/魂会 4h），此闸拦的是
+  // 病态叠加（连发风暴/重试风暴）——超预算自动沉默并留痕，不硬扛。
+  static uint32_t s_budHourMs = 0;
+  static uint32_t s_budDayTs = 0;
+  static int s_budHourN = 0, s_budDayN = 0;
+  if (s_budHourMs == 0 || nowMs - s_budHourMs >= 3600000UL) {
+    s_budHourMs = nowMs;
+    s_budHourN = 0;
+  }
+  time_t budDay = time_ok() ? (time(nullptr) / 86400) : 0;
+  if (budDay != (time_t)s_budDayTs) {
+    s_budDayTs = (uint32_t)budDay;
+    s_budDayN = 0;
+  }
+  if (s_budHourN >= 6 || s_budDayN >= 40) {
+    static uint32_t s_budLogMs = 0;
+    if (s_budLogMs == 0 || nowMs - s_budLogMs > 3600000UL) {
+      s_budLogMs = nowMs;
+      memory.logEvent("event", "【预算】云会话达到限额（时 6/日 40），自动沉默到下个窗口。");
+      ESP_LOGW(TAG, "会话预算用尽：时 %d/6 日 %d/40，拒绝注入", s_budHourN, s_budDayN);
+    }
+    return false;
+  }
   if (!s_hostSay(json_escape(deviceSay))) return false;
   s_lastInjectMs = nowMs;   // 刷新注入时刻（表达链冷却基准）
+  s_budHourN++;             // 注入成功才计预算（失败没消耗云会话）
+  s_budDayN++;
   // 云回复稍后经 A 通道（sentence_start/stop）落账——这里清"本轮已记账"名额，
   // 否则上一轮对话留下的 flag 会把自发说话的回复挡掉。命令文本本身不记（正文才是它说的话）
   {
@@ -654,6 +715,7 @@ static void lesson_refute(const std::string& goalText) {
       continue;
     s_lessons[i].state = 0;
     s_lessons[i].hits = 1;
+    s_refuteStreak++;   // P1-2：转正教训被反证=自改依据出错的信号，连击门控晨间整理
     changed = true;
     memory.logEvent("event", "【教训回退】「" + utf8_cut(goalText, 24) +
                                  "」又空转了，教训降回候选观察：" + s_lessons[i].text);
@@ -819,10 +881,6 @@ static int capacity_tier() {
   if (blk >= 20000 && ps >= 96 * 1024 && mind.bodyStrain <= 0.60f) return 0;
   if (blk >= 14000 && ps >= 64 * 1024 && mind.bodyStrain <= 0.75f) return 1;
   return 2;
-}
-
-static bool capacity_ok() {
-  return capacity_tier() == 0;   // 晨间整理等重活仍要求满档
 }
 
 static std::string capacity_line() {
@@ -1119,6 +1177,8 @@ static void try_soulmeet(uint32_t nowMs) {
         "④若发现能改进你自身固件或能力的想法，用 consciousness.record_insight 记一条提案；"
         "⑤最后一两句小结。目标已完成就直接 action=done。禁止寒暄。";
   }
+  // P1-1：客观统计标签注入（外部统计非自报）——云端按真实历史表现校准行动
+  pend += "【客观状态】" + metacog_line() + "（设备侧统计）。";
   if (s_smIdleSettle)   // 上一次魂会空转：显式警告（结算回填，同任务无锁）
     pend += "注意：上一次你没有写回，这次 goal_update 是硬性要求。";
   if (knock_and_pend(sanitize_utf8(utf8_cut(pend, 1200)))) {
@@ -1261,6 +1321,8 @@ static void drain_notes() {
               mind.valenceNudge(0.05f);
               lesson_evidence(gtext);       // P0-1：同目标成功会话=教训证据（配对计数）
               s_smFailStreak = 0;
+              s_smTotal++;                  // P1-1 元认知账：会话+1（成功）
+              s_refuteStreak = 0;           // 有效证据=反证连击清零
               ESP_LOGI(TAG, "目标推进结算：[%d]「%s」已写回", settleGoal + 1, gtext.c_str());
             } else {
               memory.logGoalEvent(
@@ -1277,6 +1339,8 @@ static void drain_notes() {
               mind.submitWorkspace("lesson", "目标「" + utf8_cut(gtext, 24) +
                                                  "」这次没有写回进展", 0.60f);
               if (s_smFailStreak < 3) s_smFailStreak++;
+              s_smTotal++;                  // P1-1 元认知账：会话+1（空转）
+              s_smIdleN++;
               ESP_LOGI(TAG, "目标推进结算：[%d]「%s」未写回（空转）", settleGoal + 1, gtext.c_str());
             }
             s_smIdleSettle = !settleWrote;   // 结算 → 魂会静态（同任务，下一拍读）
@@ -1335,15 +1399,22 @@ static void drain_notes() {
         if (sp == std::string::npos) break;
         start = sp + 1;
       }
-      int mm = memory.moodApply(sec[0]);      // 情绪精标注（行号|情绪）
-      memory.applyTidyOps(sec[1]);            // 删低价值（内部日志输出删除数）
+      int mm = 0;
+      bool gate = metacog_gate();   // P1-2：门关=只增不删（对既有记忆的修改全拦）
+      if (gate) {
+        mm = memory.moodApply(sec[0]);      // 情绪精标注（行号|情绪）
+        memory.applyTidyOps(sec[1]);        // 删低价值（内部日志输出删除数）
+      } else {
+        ESP_LOGW(TAG, "元认知门关闭：本次整理跳过删记忆/改情绪（成事率低/教训连翻）");
+        memory.logEvent("event", "【元认知门】自我状态不佳，本次晨间整理只新增（关系/总结），不删不改。");
+      }
       int rr = memory.relationsApply(sec[2]); // 关系抽取（偏好|承诺|边界）
       if (sec[3].size() >= 8) memory.setSemantic(sec[3]);   // 新自我总结
       // 行号保护窗口关闭：整理变更已执行完，恢复淘汰重写资格
       s_reviewActive = false;
       memory.setRewriteSuspend(false);
-      ESP_LOGI(TAG, "晨间整理：情绪改 %d 条，关系 +%d 条，总结 %uB",
-               mm, rr, (unsigned)sec[3].size());
+      ESP_LOGI(TAG, "晨间整理：情绪改 %d 条，关系 +%d 条，总结 %uB%s",
+               mm, rr, (unsigned)sec[3].size(), gate ? "" : "（门控：只增不删）");
       break;
     }
     case 8:   // 云情绪回灌：服务器对回复的情绪判断 → 本地心情微调（白名单内）
@@ -1723,6 +1794,7 @@ static void life_task(void*) {
         if (!s_councilLine.empty())
           snap += ",\"soul_council\":\"" + json_escape(s_councilLine) + "\"";
         snap += ",\"capacity\":\"" + json_escape(capacity_line()) + "\"";
+        snap += ",\"metacog\":\"" + json_escape(metacog_line()) + "\"";
         snap += ",\"organism\":\"" + json_escape(organism.line()) + "\"";
         snap += ",\"owner_rhythm\":\"" + json_escape(owner_rhythm_line()) + "\"";
         snap += "}";

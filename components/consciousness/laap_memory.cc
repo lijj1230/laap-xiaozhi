@@ -827,9 +827,36 @@ void MemorySystem::applyTidyOps(const std::string& opsJson) {
     return;
   }
 
+  // P1-4 溯源（LangState/Uproot-lite）：收集被删行的正文与目标标签。
+  // 主事实被删后，同目标下几乎是它复述的行（双向 bigram 覆盖≥0.5）一并失效——
+  // 一起删，防"孤儿复述"留在记忆里继续传播已删除的说法；覆盖<0.5 的独立
+  // 事实不动（2612.14093 破坏性覆盖悬崖：删除必须保守）。
+  struct DelSeed { std::string x, g; };
+  std::vector<DelSeed> seeds;
+  {
+    int ln = 0;
+    size_t p2 = 0;
+    while (p2 < allLen) {
+      size_t e2 = p2;
+      while (e2 < allLen && all[e2] != '\n') e2++;
+      std::string l(all + p2, e2 - p2);
+      p2 = e2 + 1;
+      while (!l.empty() && (l.front() == ' ' || l.front() == '\r')) l.erase(l.begin());
+      while (!l.empty() && (l.back() == ' ' || l.back() == '\r')) l.pop_back();
+      if (l.empty()) continue;
+      ln++;
+      if (ln <= total && del[ln - 1]) {
+        DelSeed s;
+        s.x = utf8_cut(extract_x(l), 80);
+        s.g = parse_gtag(l);
+        if (!s.x.empty()) seeds.push_back(std::move(s));
+      }
+    }
+  }
+
   PsBuf out;
   out.alloc(allLen + 64);
-  int lineno = 0, kept = 0;
+  int lineno = 0, kept = 0, derived = 0;
   pos = 0;
   while (pos < allLen) {
     size_t eol = pos;
@@ -842,6 +869,22 @@ void MemorySystem::applyTidyOps(const std::string& opsJson) {
     if (l.empty()) continue;
     lineno++;
     if (lineno <= total && del[lineno - 1]) continue;
+    // 派生删除：与某条被删行同源（g 标签相同）且正文高度重叠
+    if (!seeds.empty()) {
+      std::string gx = parse_gtag(l);
+      if (!gx.empty()) {
+        std::string lx = utf8_cut(extract_x(l), 80);
+        if (!lx.empty()) {
+          bool drop = false;
+          for (auto& sd : seeds) {
+            if (sd.g.empty() || sd.g != gx) continue;
+            float cov = (bigram_coverage(sd.x, lx) + bigram_coverage(lx, sd.x)) * 0.5f;
+            if (cov >= 0.5f) { drop = true; break; }
+          }
+          if (drop) { derived++; continue; }
+        }
+      }
+    }
     out.add(l);
     out.add("\n", 1);
     kept++;
@@ -854,7 +897,7 @@ void MemorySystem::applyTidyOps(const std::string& opsJson) {
   }
   heap_caps_free(all);
 
-  ESP_LOGI(TAG, "整理完成：删 %d 条，剩 %d 条", cnt, kept);
+  ESP_LOGI(TAG, "整理完成：删 %d 条（含溯源派生 %d 条），剩 %d 条", cnt + derived, derived, kept);
 }
 
 // ================= noveltyOf（关键词基线：片段与已有记忆的字面重复度越低越新颖） =================

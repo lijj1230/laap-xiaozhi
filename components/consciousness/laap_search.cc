@@ -6,6 +6,7 @@
 #include <esp_crt_bundle.h>
 #include <esp_timer.h>
 #include <esp_heap_caps.h>
+#include <ctime>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <cstring>
@@ -34,6 +35,25 @@ namespace laap {
 LaapSearch laapSearch;
 
 static uint32_t now_ms() { return (uint32_t)(esp_timer_get_time() / 1000LL); }
+
+// P1-3 搜索日预算（OpenLife-lite）：web_search + paper_search 共用一本账。
+// 发起即计（失败的连接也耗 TLS/带宽/阻塞）。正常主人对话一天远用不完；
+// 拦的是云端循环调用类病态流量。时钟未同步时放行（无法按日切账）。
+static const int SEARCH_DAY_BUDGET = 30;
+static uint32_t s_schDayTs = 0;
+static int s_schDayN = 0;
+static bool search_budget_take() {
+  time_t nowT = time(nullptr);
+  if (nowT < 1700000000) return true;   // 时钟不可信：不设限
+  uint32_t day = (uint32_t)(nowT / 86400);
+  if (day != s_schDayTs) { s_schDayTs = day; s_schDayN = 0; }
+  if (s_schDayN >= SEARCH_DAY_BUDGET) {
+    ESP_LOGW(TAG, "搜索日预算用尽（%d/%d），拒绝", s_schDayN, SEARCH_DAY_BUDGET);
+    return false;
+  }
+  s_schDayN++;
+  return true;
+}
 
 // ---- HTTP GET → 调用方缓冲（预算内；30x 手动跟随——open/read 流模式不自动跟随，
 //      必应 302 实测；返回 false=失败，bodyLen=有效字节数）----
@@ -245,6 +265,11 @@ std::string LaapSearch::search(const std::string& query, int maxHit, int maxLen)
   }
   std::lock_guard<std::mutex> g(mux_, std::adopt_lock);
   lastError.clear();
+  // P1-3 日预算：超限返回说明文本（云端可读可转述，不是静默失败）
+  if (!search_budget_take()) {
+    lastError = "今日搜索预算已用完";
+    return "（搜索预算用完了，请改用自己的知识回答，明天再试检索。）";
+  }
   // 堆门禁：内部堆最大块 < TLS 握手需求时不点火（软失败让云端降级回答）；
   // 日志带实际块值，便于随版本标定
   {
@@ -331,6 +356,11 @@ std::string LaapSearch::searchPapers(const std::string& query, int maxPapers, in
   }
   std::lock_guard<std::mutex> g(mux_, std::adopt_lock);
   lastError.clear();
+  // P1-3 日预算（与 web_search 同账本）
+  if (!search_budget_take()) {
+    lastError = "今日搜索预算已用完";
+    return "（检索预算用完了，请改用自己的知识回答，明天再试。）";
+  }
   if (maxPapers < 1) maxPapers = 3;
   if (maxPapers > 5) maxPapers = 5;
   std::string url = "https://api.crossref.org/works?query=" + url_encode(query) +
