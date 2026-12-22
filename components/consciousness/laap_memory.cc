@@ -322,6 +322,7 @@ std::string MemorySystem::recentContext(int maxChars) {
 // P0-2 稀有度加权（IMPRINT-lite，2026-12 调研 arXiv 2612.30095）：查询切词
 //（CJK 相邻双字 bigram + ASCII 词），对召回缓冲 memmem 实扫文档频率 df，
 // 稀有词（df≤0.25）按 (1-df/0.25)² 加权进命中行总分——无嵌入/无索引/无训练。
+// 召回=整句精确或任一稀有词命中；精确命中+0.45 保底（放宽召回才有稀有度区分度）。
 static const char* RARE_STOP[] = {
     "the", "and", "for", "with", "that", "this", "from", "have", "are", "was",
     "will", "what", "when", "how", "why", "who", "you", "your", "not", "but"};
@@ -363,7 +364,7 @@ static void rare_terms(const std::string& q, std::vector<std::string>& ts) {
 std::string MemorySystem::recallSmart(const std::string& query, int maxChars, bool allowNet) {
   std::lock_guard<std::recursive_mutex> g(mux_);
   // hits 只存缓冲内偏移（不复制整行）——大文件读进 PSRAM，内部堆零整块负担
-  struct Hit { size_t off; size_t len; float score; };
+  struct Hit { size_t off; size_t len; bool exact; float score; };
   std::vector<Hit> hits;
 
   int effChars = maxChars;
@@ -409,7 +410,16 @@ std::string MemorySystem::recallSmart(const std::string& query, int maxChars, bo
       for (size_t t = 0; t < rts.size(); t++)
         if (l.find(rts[t]) != std::string::npos) dfc[t]++;
     }
-    if (l.empty() || l.find(query) == std::string::npos) continue;
+    // 召回门槛（审计 2026-12-21 P1）：整句精确命中，或含任一稀有词。旧门槛
+    // "整句包含"下命中行必然全含稀有词（稀有词是 query 的子串），稀有度加分
+    // 对所有 hits 是同一常数、排序无效；放宽后 rare-only 行才让 df 加分有区分度
+    bool exact = l.find(query) != std::string::npos;
+    bool rareHit = false;
+    if (!exact && !rts.empty()) {
+      for (size_t t = 0; t < rts.size(); t++)
+        if (l.find(rts[t]) != std::string::npos) { rareHit = true; break; }
+    }
+    if (l.empty() || (!exact && !rareHit)) continue;
     float fw, fr;
     parse_wt(l, fw, fr);
     float wn = (fw > 3 ? 3 : fw) / 3.0f;
@@ -420,7 +430,7 @@ std::string MemorySystem::recallSmart(const std::string& query, int maxChars, bo
     std::string gt = parse_gtag(l);
     float gb = (!it0.empty() && !gt.empty() && bigram_mostly_in(gt, it0)) ? 0.10f : 0.0f;
     // recency×importance×relevance 三项加权（旧权重 0.5/0.5，新增重要性维度）
-    hits.push_back({off, l.size(),
+    hits.push_back({off, l.size(), exact,
                     wn * 0.35f + fr * 0.35f + iw * 0.30f + ib + mb + gb});
   }
   // P0-2：df→权重→命中行稀有度加分（行内稀词越多越靠前，钳 0..1 再乘系数）
@@ -435,7 +445,8 @@ std::string MemorySystem::recallSmart(const std::string& query, int maxChars, bo
       for (size_t t = 0; t < rts.size(); t++)
         if (rw[t] > 0.0f && hl.find(rts[t]) != std::string::npos) s += rw[t];
       if (s > 1.0f) s = 1.0f;
-      h.score += s * 0.40f;
+      // 精确命中+0.45 保底（优先于稀有度）；rare-only 行的 s 此时才有区分度
+      h.score += (h.exact ? 0.45f : 0.0f) + s * 0.40f;
     }
   }
   if (hits.empty()) {
@@ -818,7 +829,9 @@ void MemorySystem::applyTidyOps(const std::string& opsJson) {
     }
     if (numStr.empty()) continue;
     long n = strtol(numStr.c_str(), nullptr, 10);
-    if (n < 1 || n > total || chunk.find("\"del\"") == std::string::npos) continue;
+    // 精确匹配 op 字段（云端 schema [{"n":x,"op":"del"}]）：旧 "del" 模糊匹配
+    // 会被 "del":false 或注释性字样误触发删行+派生连删
+    if (n < 1 || n > total || chunk.find("\"op\":\"del\"") == std::string::npos) continue;
     if (!del[n - 1]) { del[n - 1] = 1; cnt++; }
   }
   if (!cnt) {
@@ -889,15 +902,15 @@ void MemorySystem::applyTidyOps(const std::string& opsJson) {
     out.add("\n", 1);
     kept++;
   }
+  heap_caps_free(all);
   if (out.ok) {
     fs_write_buf(EP_PATH, out.p, out.len);
     count_ = (uint32_t)kept;
+    ESP_LOGI(TAG, "整理完成：删 %d 条（含溯源派生 %d 条），剩 %d 条", cnt + derived, derived, kept);
   } else {
-    ESP_LOGE(TAG, "整理重写失败：PSRAM 缓冲不足");
+    // 失败不再打成功账（审计 P2）：写入失败本轮删除未生效，只报警告不给统计
+    ESP_LOGW(TAG, "晨间整理写入失败（盘满/内存），本轮未生效");
   }
-  heap_caps_free(all);
-
-  ESP_LOGI(TAG, "整理完成：删 %d 条（含溯源派生 %d 条），剩 %d 条", cnt + derived, derived, kept);
 }
 
 // ================= noveltyOf（关键词基线：片段与已有记忆的字面重复度越低越新颖） =================
@@ -925,7 +938,18 @@ void MemorySystem::onRestored() {
   size_t allLen = 0;
   char* all = fs_read_alloc(EP_PATH, FILE_CAP, allLen);
   if (all != nullptr) {
-    for (size_t i = 0; i < allLen; i++) if (all[i] == '\n') count_++;
+    // 与 episodicNumberedTail/applyTidyOps 同口径：非空行（首尾空白/CR 裁剪后）
+    // 计数。旧按 '\n' 计数把空行/残尾也算进总数，行号与整理面板错位（审计 P2）
+    size_t p = 0;
+    while (p < allLen) {
+      size_t e = p;
+      while (e < allLen && all[e] != '\n') e++;
+      std::string l(all + p, e - p);
+      p = e + 1;
+      while (!l.empty() && (l.front() == ' ' || l.front() == '\r')) l.erase(l.begin());
+      while (!l.empty() && (l.back() == ' ' || l.back() == '\r')) l.pop_back();
+      if (!l.empty()) count_++;
+    }
     heap_caps_free(all);
   }
 }

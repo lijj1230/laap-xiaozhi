@@ -93,7 +93,9 @@ static NetworkResult<> FollowRedirects(Http* http, const std::string& method,
             ESP_LOGW(TAG, "HTTP %d 但无 Location 头，按最终响应处理", *sc);
             return {};
         }
-        if (loc.rfind("http", 0) != 0) {   // 相对路径：按 origin 补全
+        if (loc.rfind("//", 0) == 0) {     // scheme-relative（//host/path）：仅补协议头
+            loc = "https:" + loc;          // 静态版本源恒为 https；不能拼成 origin//host
+        } else if (loc.rfind("http", 0) != 0) {   // 相对路径：按 origin 补全
             size_t sp = url.find("//");
             if (sp == std::string::npos)
                 return std::unexpected(NetworkError::InvalidArgument());
@@ -124,7 +126,34 @@ NetworkResult<> Ota::CheckVersionStatic() {
         ESP_LOGE(TAG, "Failed to fetch version json, status: %d", *status_code);
         return std::unexpected(NetworkError::HttpFailed(*status_code));
     }
-    std::string data = http->ReadAll();
+    // 版本描述 json 只有几十字节，而 ReadAll 会按 Content-Length 预分配内存：
+    // 静态源异常返回超大长度时，开机自动检查路径上 malloc 失败即 abort
+    //（本工程 -fno-exceptions）——先查长度，超 64KB 直接判失败（P1，2026-12-21）
+    constexpr size_t kMaxVersionJson = 64 * 1024;
+    size_t body_len = http->GetBodyLength();
+    if (body_len > kMaxVersionJson) {
+        ESP_LOGE(TAG, "版本源响应异常过大（%u KB），拒绝拉取", (unsigned)(body_len / 1024));
+        http->Close();
+        return std::unexpected(NetworkError::ProtocolError());
+    }
+    std::string data;
+    if (body_len == 0) {
+        // chunked（拿不到长度）：ReadAll 会无界增长，改分块循环读 + 同一硬上限
+        std::string buf(1024, '\0');
+        while (data.size() < kMaxVersionJson) {
+            auto ret = http->Read(buf.data(), buf.size());
+            if (!ret || *ret == 0) break;
+            data.append(buf.data(), *ret);
+        }
+        if (data.size() >= kMaxVersionJson) {
+            ESP_LOGE(TAG, "版本源响应异常过大（chunked 超 %u KB），拒绝拉取",
+                     (unsigned)(kMaxVersionJson / 1024));
+            http->Close();
+            return std::unexpected(NetworkError::ProtocolError());
+        }
+    } else {
+        data = http->ReadAll();
+    }
     http->Close();
 
     cJSON *root = cJSON_Parse(data.c_str());
@@ -147,8 +176,17 @@ NetworkResult<> Ota::CheckVersionStatic() {
                 ESP_LOGI(TAG, "Current is the latest version");
             }
             cJSON *force = cJSON_GetObjectItem(firmware, "force");
+            // force 仅在版本号确实更新（即上面 IsNewVersionAvailable 的判定结果）时
+            // 才允许生效：静态源没有服务端状态，做不到"只强一次"——版本相同或更旧
+            // 时若仍响应 force，会每次开机都强刷→无限"下载-烧录-重启"循环（P1）。
+            // 想对同版本重新强刷，只能发布更高的版本号
             if (cJSON_IsNumber(force) && force->valueint == 1) {
-                has_new_version_ = true;
+                if (has_new_version_) {
+                    ESP_LOGI(TAG, "force=1：版本确实更新，按新版本安装");
+                } else {
+                    ESP_LOGW(TAG, "force=1 但版本 %s 不高于当前 %s——静态源无法只强一次，忽略 force",
+                             firmware_version_.c_str(), current_version_.c_str());
+                }
             }
         }
     } else {
@@ -393,7 +431,7 @@ bool Ota::Upgrade(const std::string& firmware_url, std::function<void(int progre
 
     size_t content_length = http->GetBodyLength();
     if (content_length == 0) {
-        ESP_LOGE(TAG, "Failed to get content length");
+        ESP_LOGE(TAG, "版本源未提供 content-length（chunked 响应不支持）");
         return false;
     }
 
@@ -437,7 +475,8 @@ bool Ota::Upgrade(const std::string& firmware_url, std::function<void(int progre
                 memcpy(&new_app_info, image_header.data() + sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t), sizeof(esp_app_desc_t));
 
                 if (esp_ota_begin(update_partition, OTA_WITH_SEQUENTIAL_WRITES, &update_handle)) {
-                    esp_ota_abort(update_handle);
+                    // begin 失败时句柄无效，不能再对它 abort（仅在 begin 成功后的
+                    // 失败路径才允许 esp_ota_abort）
                     ESP_LOGE(TAG, "Failed to begin OTA");
                     heap_caps_free(buffer);
                     return false;
@@ -523,7 +562,7 @@ std::expected<std::vector<int>, std::string> Ota::ParseVersion(const std::string
 bool Ota::IsNewVersionAvailable(const std::string& currentVersion, const std::string& newVersion) {
     auto current = ParseVersion(currentVersion);
     if (!current) {
-        ESP_LOGW(TAG, "Cannot parse current version \"%s\": %s", currentVersion.c_str(),
+        ESP_LOGW(TAG, "版本段非数字，拒绝比较：当前版本 \"%s\"（%s）", currentVersion.c_str(),
                  current.error().c_str());
         return false;
     }
@@ -532,20 +571,25 @@ bool Ota::IsNewVersionAvailable(const std::string& currentVersion, const std::st
     if (!newer) {
         // Never report an update we cannot compare, otherwise a malformed version string would
         // trigger a firmware downgrade or an endless upgrade loop.
-        ESP_LOGW(TAG, "Ignoring firmware version \"%s\": %s", newVersion.c_str(),
+        ESP_LOGW(TAG, "版本段非数字，拒绝比较：远端版本 \"%s\"（%s）", newVersion.c_str(),
                  newer.error().c_str());
         return false;
     }
 
-    for (size_t i = 0; i < std::min(current->size(), newer->size()); ++i) {
-        if ((*newer)[i] > (*current)[i]) {
+    // 段数不等按补零归一（"2.7" ≡ "2.7.0"）：原实现把段数更多的一方当更新，
+    // 同版本会被误判"有新版"而反复升级
+    size_t n = std::max(current->size(), newer->size());
+    for (size_t i = 0; i < n; ++i) {
+        int c = i < current->size() ? (*current)[i] : 0;
+        int v = i < newer->size() ? (*newer)[i] : 0;
+        if (v > c) {
             return true;
-        } else if ((*newer)[i] < (*current)[i]) {
+        } else if (v < c) {
             return false;
         }
     }
 
-    return newer->size() > current->size();
+    return false;
 }
 
 std::string Ota::GetActivationPayload() {

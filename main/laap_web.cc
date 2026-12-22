@@ -283,8 +283,9 @@ async function loadCfg(){try{const c=JSON.parse(await j('/api/config'));let h=''
  $('cfg').innerHTML=h}catch(e){}}
 async function saveCfg(){const fd=new URLSearchParams();
  for(const k of['express_cd_min','idle_silence_min','idle_every_min','quiet_start','quiet_end','screen_off_min'])fd.append(k,$('c_'+k).value);
- await j('/api/config',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:fd});
- $('cfgmsg').textContent='已保存';setTimeout(()=>$('cfgmsg').textContent='',2000);poll()}
+ try{const r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:fd});
+ if(!r.ok)throw 0;$('cfgmsg').textContent='已保存'}catch(e){$('cfgmsg').textContent='保存失败（网络）'}
+ setTimeout(()=>$('cfgmsg').textContent='',2000);poll()}
 async function loadSnaps(){try{$('snaps').textContent=JSON.parse(await j('/api/snapshots')).text||'（无快照）'}catch(e){}}
 async function restoreSnap(){const i=$('snapidx').value;if(i===''){$('snapmsg').textContent='先填序号';return}
  if(!confirm('恢复到快照 #'+i+'？当前状态会先备份到 .pre，建议之后重启设备。'))return;
@@ -332,7 +333,7 @@ function buildNet(raw){
  for(const e of links){ns[e[0]].deg++;ns[e[1]].deg++}
  NET.nodes=ns;NET.links=links;NET.sel=-1;
  $('gstat').textContent=N+' 节点 · '+links.length+' 连线（目标线 + 相似线）';
- if(!NET.raf)NET.raf=requestAnimationFrame(draw);
+ if($('gwrap').style.display!=='none'&&!NET.raf)NET.raf=requestAnimationFrame(draw);
 }
 function physics(){
  const ns=NET.nodes,L=NET.links,N=ns.length;
@@ -351,6 +352,7 @@ function physics(){
 }
 function nbSet(){const s=new Set;for(const e of NET.links){if(e[0]===NET.sel)s.add(e[1]);if(e[1]===NET.sel)s.add(e[0])}return s}
 function draw(){
+ if($('gwrap').style.display==='none'){NET.raf=0;return}
  const c=$('net');if(!c){NET.raf=0;return}
  const ctx=c.getContext('2d'),W=c.clientWidth||640,H=c.clientHeight||420,dpr=window.devicePixelRatio||1;
  if(c.width!==Math.round(W*dpr)||c.height!==Math.round(H*dpr)){c.width=Math.round(W*dpr);c.height=Math.round(H*dpr)}
@@ -441,34 +443,44 @@ static std::string json_str_field(const std::string& s) {
 static bool url_get(httpd_req_t* req, const char* key, char* out, size_t n) {
   char qbuf[512];
   if (httpd_req_get_url_query_str(req, qbuf, sizeof(qbuf)) != ESP_OK) return false;
-  if (httpd_query_key_value(qbuf, key, out, n) != ESP_OK) return false;
+  // httpd_query_key_value 在值超出缓冲被截断时不写值直接报错，长查询词会被误报
+  // "缺少 q 参数"（2026-12-22 审计 P2）——提取与解码自己实现。
   // esp_http_server 不解码百分号：中文查询词会以 %E4%BB%8A 原样到达
   // （不解码=二次编码搜出乱结果，实测；+ 号同按空格还原）
-  char* o = out;
-  for (char* p = out; *p; p++) {
-    if (*p == '%' && isxdigit((unsigned char)p[1]) && isxdigit((unsigned char)p[2])) {
-      auto hex = [](char c) -> int {
-        return (c >= '0' && c <= '9') ? c - '0' : (tolower((unsigned char)c) - 'a' + 10);
-      };
-      *o++ = (char)(hex(p[1]) * 16 + hex(p[2]));
-      p += 2;
-    } else if (*p == '+') {
-      *o++ = ' ';
-    } else {
-      *o++ = *p;
+  size_t klen = strlen(key);
+  const char* v = nullptr;
+  // 前界须是 '?'/'&'：防止匹配到其它 key 的尾缀（如 "seq=" 里的 "q="）
+  for (const char* p = qbuf; (p = strstr(p, key)) != nullptr; p += klen) {
+    if (p[klen] == '=' && (p == qbuf || p[-1] == '?' || p[-1] == '&')) {
+      v = p + klen + 1;
+      break;
     }
   }
-  *o = 0;
+  if (v == nullptr) return false;
+  auto hex = [](char c) -> int {
+    return (c >= '0' && c <= '9') ? c - '0' : (tolower((unsigned char)c) - 'a' + 10);
+  };
+  size_t o = 0;
+  const char* p = v;
+  while (*p && *p != '&' && o + 1 < n) {
+    if (*p == '%' && isxdigit((unsigned char)p[1]) && isxdigit((unsigned char)p[2])) {
+      out[o++] = (char)(hex(p[1]) * 16 + hex(p[2]));
+      p += 3;
+    } else {
+      out[o++] = (*p == '+') ? ' ' : *p;
+      p++;
+    }
+  }
+  // 截断若落在 UTF-8 多字节序列中间：回退到完整字符边界（残字节会让下游搜出乱码）
+  size_t cont = 0;
+  while (cont < o && ((unsigned char)out[o - 1 - cont] & 0xC0) == 0x80) cont++;
+  if (cont < o) {
+    unsigned char lead = (unsigned char)out[o - 1 - cont];
+    int expect = (lead & 0x80) == 0 ? 1 : (lead & 0xE0) == 0xC0 ? 2 : (lead & 0xF0) == 0xE0 ? 3 : 4;
+    if (expect > 1 && cont + 1 < expect) o -= cont + 1;
+  }
+  out[o] = 0;
   return true;
-}
-
-static void apply_cfg_field(const char* key, long v) {
-  if (strcmp(key, "express_cd_min") == 0) laap::cfg.expressCdMin = (uint32_t)(v < 0 ? 0 : v > 240 ? 240 : v);
-  else if (strcmp(key, "idle_silence_min") == 0) laap::cfg.idleSilenceMin = (uint32_t)(v < 0 ? 0 : v > 1440 ? 1440 : v);
-  else if (strcmp(key, "idle_every_min") == 0) laap::cfg.idleEveryMin = (uint32_t)(v < 0 ? 0 : v > 1440 ? 1440 : v);
-  else if (strcmp(key, "quiet_start") == 0) laap::cfg.quietStart = (int)(v < 0 ? 0 : v > 23 ? 23 : v);
-  else if (strcmp(key, "quiet_end") == 0) laap::cfg.quietEnd = (int)(v < 0 ? 0 : v > 23 ? 23 : v);
-  else if (strcmp(key, "screen_off_min") == 0) laap::cfg.screenOffMin = (uint32_t)(v < 0 ? 0 : v > 240 ? 240 : v);
 }
 
 static std::string cfg_json() {
@@ -480,6 +492,19 @@ static std::string cfg_json() {
            (unsigned)laap::cfg.idleEveryMin, laap::cfg.quietStart, laap::cfg.quietEnd,
            (unsigned)laap::cfg.screenOffMin);
   return std::string(buf);
+}
+
+// 请求体残余排空：keep-alive 下残留字节会被 httpd 当下一个请求解析
+// （钳位截断 / recv 早退后都要尽力读完，2026-12-21 审计 P2）
+static void drain_body(httpd_req_t* req, int alreadyRead) {
+  char buf[256];
+  int64_t remaining = (int64_t)req->content_len - alreadyRead;
+  while (remaining > 0) {
+    int r = httpd_req_recv(req, buf,
+                           remaining > (int)sizeof(buf) ? (int)sizeof(buf) : (int)remaining);
+    if (r <= 0) break;
+    remaining -= r;
+  }
 }
 
 // ---------------- 路由 ----------------
@@ -533,10 +558,10 @@ static esp_err_t h_memory(httpd_req_t* req) {
   if (!url_get(req, "q", q, sizeof(q)) || q[0] == 0)
     return send_json(req, std::string("{\"text\":\"（缺少 q 参数）\"}"));
   std::string hit = laap::life_recall(q, 500);
-  // 搜记忆是关键词精确匹配：旧条目可能已被权重淘汰（300 条上限），
-  // 提示换词或改用论文/网络搜索（2026-12-20 用户反馈"搜索会失败"）
+  // 召回按整句/词组相似匹配，并非精确匹配：越罕见的关键词召回越多
+  // （2026-12-20 用户反馈"搜索会失败"；2026-12-22 随召回语义放宽同步文案）
   return send_json(req, json_str_field(
-      hit.empty() ? "（记忆里没有找到：关键词是精确匹配，旧条目可能已按权重淘汰——换个词，"
+      hit.empty() ? "（记忆里没有找到：支持整句或词组，越罕见的关键词召回越多——换个词，"
                     "或用「搜论文/搜网络」）" : hit));
 }
 
@@ -586,15 +611,14 @@ static esp_err_t h_cfg_post(httpd_req_t* req) {
     if (r <= 0) break;   // 超时/无数据（HTTPD_SOCK_ERR_TIMEOUT）：用已读到的部分
     len += r;
   }
+  drain_body(req, len);   // 钳位/早退后的残余排空，防 keep-alive 串请求（审计 P2）
   bool any = false;
   if (len > 0) {
     buf[len] = 0;
     for (auto k : keys) {
       char v[16] = {0};
-      if (httpd_query_key_value(buf, k, v, sizeof(v)) == ESP_OK && v[0]) {
-        apply_cfg_field(k, strtol(v, nullptr, 10));
-        any = true;
-      }
+      if (httpd_query_key_value(buf, k, v, sizeof(v)) == ESP_OK && v[0])
+        any |= laap::cfg_set_field(k, strtol(v, nullptr, 10));   // 加锁接口（NVS 同步）
     }
   }
   if (any && !laap::cfg.save()) ESP_LOGW(TAG, "NVS 写失败（本次有效，重启还原）");
@@ -605,24 +629,10 @@ static esp_err_t h_cfg_post(httpd_req_t* req) {
 // POST /api/rules：PC 直写行为规则（语音训练超长被截断时的兜底通道）。
 // body=规则文本（可多行，一行一条）；走 rules.apply 合并语义——相似行就地更新、
 // 新行追加、满 6 条替换最相近一条，绝不删未涉及项。返回当前完整规则表。
-// body 超出钳位上限时残余必须读干净——keep-alive 下残留字节会被 httpd 当
-// 下一个请求解析（2026-12-21 审计 P2）
-static void drain_body(httpd_req_t* req, int alreadyRead) {
-  char buf[256];
-  int64_t remaining = (int64_t)req->content_len - alreadyRead;
-  while (remaining > 0) {
-    int r = httpd_req_recv(req, buf,
-                           remaining > (int)sizeof(buf) ? (int)sizeof(buf) : (int)remaining);
-    if (r <= 0) break;
-    remaining -= r;
-  }
-}
-
 static esp_err_t h_rules_post(httpd_req_t* req) {
   std::string body;
   int remaining = req->content_len;
-  bool clamped = false;
-  if (remaining > 1500) { remaining = 1500; clamped = true; }   // 规则表上限 6×160B，留足余量
+  if (remaining > 1500) remaining = 1500;   // 规则表上限 6×160B，留足余量
   char buf[256];
   while (remaining > 0) {
     int r = httpd_req_recv(req, buf, remaining > (int)sizeof(buf) ? (int)sizeof(buf) : remaining);
@@ -630,7 +640,7 @@ static esp_err_t h_rules_post(httpd_req_t* req) {
     body.append(buf, r);
     remaining -= r;
   }
-  if (clamped) drain_body(req, 1500);
+  drain_body(req, (int)body.size());   // 钳位/早退残余都要排空，防 keep-alive 串请求（审计 P2）
   if (body.empty()) {
     // 无 body + ?clear=1：整表清空（规则被语音截断写坏时的急救通道）
     char q[16];
@@ -642,27 +652,33 @@ static esp_err_t h_rules_post(httpd_req_t* req) {
     }
     return send_json(req, "{\"error\":\"empty body\"}");
   }
-  // x-www-form-urlencoded 或裸文本都收：裸文本直接用；表单则取 rules= 值
+  // 按 Content-Type 分流（2026-12-22 审计 P2：不再对正文做 "rules=" 子串嗅探——
+  // 规则正文本身可能恰好含该串被误当表单）；取头失败一律按裸文本
+  char ct[64] = {0};
+  const bool form = httpd_req_get_hdr_value_str(req, "Content-Type", ct, sizeof(ct)) == ESP_OK &&
+                    strstr(ct, "urlencoded") != nullptr;
   std::string rulesText = body;
-  size_t rp = body.find("rules=");
-  if (rp != std::string::npos) {
-    rulesText = body.substr(rp + 6);
-    // 简单 URL 解码（%XX 与 +）
-    std::string dec;
-    auto hex = [](char c) -> int {
-      return (c >= '0' && c <= '9') ? c - '0' : (tolower((unsigned char)c) - 'a' + 10);
-    };
-    for (size_t i = 0; i < rulesText.size(); i++) {
-      if (rulesText[i] == '%' && i + 2 < rulesText.size() &&
-          isxdigit((unsigned char)rulesText[i + 1]) && isxdigit((unsigned char)rulesText[i + 2])) {
-        dec += (char)(hex(rulesText[i + 1]) * 16 + hex(rulesText[i + 2]));
-        i += 2;
-      } else if (rulesText[i] == '+')
-        dec += ' ';
-      else
-        dec += rulesText[i];
+  if (form) {
+    size_t rp = body.find("rules=");
+    if (rp != std::string::npos) {
+      rulesText = body.substr(rp + 6);
+      // 简单 URL 解码（%XX 与 +）
+      std::string dec;
+      auto hex = [](char c) -> int {
+        return (c >= '0' && c <= '9') ? c - '0' : (tolower((unsigned char)c) - 'a' + 10);
+      };
+      for (size_t i = 0; i < rulesText.size(); i++) {
+        if (rulesText[i] == '%' && i + 2 < rulesText.size() &&
+            isxdigit((unsigned char)rulesText[i + 1]) && isxdigit((unsigned char)rulesText[i + 2])) {
+          dec += (char)(hex(rulesText[i + 1]) * 16 + hex(rulesText[i + 2]));
+          i += 2;
+        } else if (rulesText[i] == '+')
+          dec += ' ';
+        else
+          dec += rulesText[i];
+      }
+      rulesText = dec;
     }
-    rulesText = dec;
   }
   bool ok = laap::rules.apply(rulesText);
   // 返回完整规则表（JSON 里 text 字段），供 PC 端核对
@@ -682,8 +698,7 @@ static esp_err_t h_rules_post(httpd_req_t* req) {
 static esp_err_t h_skills_post(httpd_req_t* req) {
   std::string body;
   int remaining = req->content_len;
-  bool clamped = false;
-  if (remaining > 1500) { remaining = 1500; clamped = true; }
+  if (remaining > 1500) remaining = 1500;
   char buf[256];
   while (remaining > 0) {
     int r = httpd_req_recv(req, buf, remaining > (int)sizeof(buf) ? (int)sizeof(buf) : remaining);
@@ -691,7 +706,7 @@ static esp_err_t h_skills_post(httpd_req_t* req) {
     body.append(buf, r);
     remaining -= r;
   }
-  if (clamped) drain_body(req, 1500);
+  drain_body(req, (int)body.size());   // 钳位/早退残余都要排空，防 keep-alive 串请求（审计 P2）
   if (body.empty()) return send_json(req, "{\"error\":\"empty body\"}");
   int n = 0;
   size_t pos = 0;
@@ -736,18 +751,24 @@ static esp_err_t h_proposals_post(httpd_req_t* req) {
 }
 
 // GET /api/snapshots：自我快照清单；POST /api/snapshots?restore=<全局序号>：
-// 恢复到快照（0=semantic v1 … 全局顺序 = 文件序×3 + (v-1)，见 laap_snap.cc）。
-// 恢复会把当前状态备份到 .pre（后悔药的后悔药）。夜间整理链自动拍（12h 节流）
+// 请求恢复到快照（0=semantic v1 … 全局顺序 = 文件序×3 + (v-1)，见 laap_snap.cc）。
+// handler 只入队（严格校验序号），实际恢复由心跳拍执行（约 10 秒内，日志在
+// laap_snap/life 侧）；恢复前当前状态备份到 .pre（后悔药的后悔药）。夜间整理链自动拍（12h 节流）
 static esp_err_t h_snapshots(httpd_req_t* req) {
   if (req->method == HTTP_POST) {
     char q[16] = {0};
     if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK &&
         httpd_query_key_value(q, "restore", q, sizeof(q)) == ESP_OK) {
-      int idx = atoi(q);
-      bool ok = laap::laapSnapRestoreByIndex(idx);
-      ESP_LOGW(TAG, "面板恢复快照 idx=%d：%s", idx, ok ? "成功" : "失败");
-      return send_json(req, ok ? "{\"ok\":true,\"msg\":\"已恢复，建议重启设备完全生效\"}"
-                               : "{\"ok\":false,\"msg\":\"恢复失败（无此快照/盘满/校验拒绝）\"}");
+      // 严格解析序号：全数字（首字符须为数字，拒负号/空白）、非空、[0,64)
+      // （2026-12-22 审计 P1：恢复会动 life/记忆状态，移出 httpd 任务改排队执行）
+      char* end = nullptr;
+      long idx = strtol(q, &end, 10);
+      if (!isdigit((unsigned char)q[0]) || *end != 0 || idx < 0 || idx >= 64)
+        return send_json(req, "{\"ok\":false,\"msg\":\"序号无效（须为数字）\"}");
+      ESP_LOGI(TAG, "收到恢复请求 idx=%ld", idx);
+      laap::laapSnapRequestRestore((int)idx);
+      return send_json(req, "{\"ok\":true,\"msg\":\"恢复请求已排队，设备将在心跳拍内"
+                            "（约 10 秒）执行，建议之后重启设备\"}");
     }
     return send_json(req, "{\"error\":\"use ?restore=<n>\"}");
   }
@@ -773,7 +794,7 @@ static esp_err_t h_ota_post(httpd_req_t* req) {
   esp_ota_handle_t handle = 0;
   if (esp_ota_begin(part, total, &handle) != ESP_OK)
     return send_json(req, "{\"error\":\"esp_ota_begin 失败（分区忙/空间不足）\"}");
-  char buf[4096];
+  char buf[2048];   // 8K 栈贴顶（审计 P2）：收包缓冲减半，吞吐损失可忽略
   size_t got = 0;
   int64_t t0 = esp_timer_get_time();
   while (got < total) {
@@ -809,7 +830,7 @@ static void web_task(void*) {
   httpd_config_t conf = HTTPD_DEFAULT_CONFIG();
   conf.server_port = 8080;        // 80 留给配网模式（WifiConfigurationAp）
   conf.max_uri_handlers = 16;     // 路由表 15 条——曾配 14，/api/ota 注册静默失败（2026-12-22 审查）
-  conf.stack_size = 8192;
+  conf.stack_size = 12288;   // OTA 流式写 + TLS 深调用路径余量（8192 曾贴顶，审计 P2）
   conf.lru_purge_enable = true;
   if (httpd_start(&s_server, &conf) != ESP_OK) {
     ESP_LOGE(TAG, "Web 面板启动失败（意识功能不受影响）");

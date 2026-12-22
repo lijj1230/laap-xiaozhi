@@ -218,7 +218,8 @@ void laap_register_consciousness_tools() {
                 "(device-side episodes + personality evolution + trust). Call this after each "
                 "completed turn with what the user said and what you replied. Duplicate logging "
                 "is automatically de-duplicated (a host-side auto channel also forwards turns). "
-                "Long texts are fine — they are trimmed on-device.",
+                "Over-long texts are NOT trimmed: anything beyond 500 bytes is rejected with "
+                "error -32602 — split long content into several calls yourself.",
                 PropertyList({Property("user_text", kPropertyTypeString).SetMaxLength(500),
                               Property("assistant_text", kPropertyTypeString, std::string(""))
                                   .SetMaxLength(500)}),
@@ -383,12 +384,27 @@ void laap_register_consciousness_tools() {
                 return std::string("（已是最新版本 " + app.ota().GetCurrentVersion() + "，无需升级）");
             }
             // 后台升级任务：下载 3MB+写 flash 数十秒——不能占 MCP worker/主循环。
-            // 单飞由 s_otaBusy 保证；静态 ctx 复用（captureless lambda 直读 static 局部）
-            static std::string s_upUrl, s_upVer;
-            s_upUrl = app.ota().GetFirmwareUrl();
+            // 单飞由 s_otaBusy 保证；静态 ctx 复用（captureless lambda 直读 static 局部）。
+            // url 不在此传：StartUpgrade 用 ota 内部保存的 firmware_url_
+            static std::string s_upVer;
             s_upVer = app.ota().GetFirmwareVersion();
             auto upgrade_task = [](void*) {
                 auto& a = Application::GetInstance();
+                // 与开机升级路径对齐（application.cc UpgradeFirmware）：关音频通道→
+                // 置 Upgrading 态→性能档省电→停音频服务。2026-12-21 审计 P1：后台
+                // 路径此前缺这三步——升级期间麦克风/喇叭仍占用 I2S，设备状态也不对。
+                // 本任务不是主任务，动作统一经 Schedule 投回主任务执行
+                a.Schedule([]() {
+                    auto& app = Application::GetInstance();
+                    auto* proto = app.protocol();
+                    if (proto && proto->IsAudioChannelOpened()) {
+                        proto->CloseAudioChannel();
+                    }
+                    app.SetDeviceState(kDeviceStateUpgrading);
+                    Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+                    app.GetAudioService().Stop();
+                });
+                vTaskDelay(pdMS_TO_TICKS(1000));   // 等主循环完成音频收尾再开下载
                 ESP_LOGI("laap_ota", "开始后台升级 → %s", s_upVer.c_str());
                 bool ok = a.ota().StartUpgrade([](int progress, size_t speed) {
                     if (progress % 10 == 0)
@@ -400,6 +416,14 @@ void laap_register_consciousness_tools() {
                     a.Schedule([]() { Application::GetInstance().Reboot(); });
                 } else {
                     ESP_LOGE("laap_ota", "升级失败——留在当前分区（双分区回滚），解锁重试");
+                    // 失败恢复对齐开机路径：重启音频服务、回省电档、状态回 Idle
+                    //（状态机允许 Upgrading→Idle），设备继续可用
+                    a.Schedule([]() {
+                        auto& app = Application::GetInstance();
+                        app.GetAudioService().Start();
+                        Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+                        app.SetDeviceState(kDeviceStateIdle);
+                    });
                     s_otaBusy = false;
                 }
                 vTaskDelete(nullptr);

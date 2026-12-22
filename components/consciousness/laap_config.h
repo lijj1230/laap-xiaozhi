@@ -25,4 +25,12 @@ struct Config {
 
 extern Config cfg;
 
+// 线程安全的字段写入（写写互斥）。key 为 express_cd_min / idle_silence_min /
+// idle_every_min / quiet_start / quiet_end / screen_off_min 之一时命中：
+// 完成 clamp 后赋值并返回 true；否则不动 cfg 返回 false。
+// 双写方（MCP consciousness.tune / Web /api/config POST）均须走此入口，
+// 禁止各自内联 clamp+赋值互踩。读侧（laap_life 心跳每拍读）无锁是既定
+// 取舍：Xtensa 32 位对齐读不撕裂，单字段读无需加锁。
+bool cfg_set_field(const char* key, long v);
+
 }  // namespace laap

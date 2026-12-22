@@ -367,7 +367,10 @@ static std::mutex s_sessMux;
 // 前移 → apply 按旧行号删错行（2026-12-21 审计 P2）。窗口=context 调用起 →
 // drain kind7 执行完；30 分钟兜底强落（云端拿素材后掉线不再 apply）
 static std::atomic<bool> s_reviewActive{false};
-static uint32_t s_reviewActiveMs = 0;
+// 窗口起点（审计 P2 修复：跨任务裸写 uint32_t 改原子；关窗必须清零——置 true 与
+// 写 ms 两拍之间心跳读到旧 ms 会误判"超 30 分钟"立即拆窗=行号保护失效、apply 删错行；
+// 清零后 `ms!=0` 守卫恰好挡住该间隙）
+static std::atomic<uint32_t> s_reviewActiveMs{0};
 
 // 按正文在当前目标表里重定位（结算用；找不到=-1，目标已被老化/移除）
 static int relocate_goal(const std::string& text) {
@@ -469,12 +472,19 @@ bool life_review_apply(const std::string& moodLines, const std::string& tidyOps,
 // ============================================================
 static bool host_busy() { return s_hostBusy && s_hostBusy(); }
 static bool time_ok() { return time(nullptr) >= 1700000000; }
+// 静音窗判定（审计 P1 修复：旧 `h>=qs || h<qe` 是恒跨午夜语义，qs<=qe 配置时
+// 恒真=全天空静音、永不说话）。显式三分支：qs>qe 跨午夜窗（如默认 23→6）；
+// qs<qe 同日窗（如 13→15）；qs==qe 零宽窗=无静音窗（恒 false，防配置退化成全天空静音）
 static bool in_quiet_window() {
   if (!time_ok()) return false;
+  int qs = cfg.quietStart, qe = cfg.quietEnd;
+  if (qs == qe) return false;             // 零宽窗：视为无静音窗
   time_t now = time(nullptr);
   struct tm t;
   localtime_r(&now, &t);
-  return t.tm_hour >= cfg.quietStart || t.tm_hour < cfg.quietEnd;
+  int h = t.tm_hour;
+  if (qs > qe) return h >= qs || h < qe;  // 跨午夜（如 23→6）
+  return h >= qs && h < qe;               // 同日窗（如 13→15）
 }
 static int wifi_rssi() {
   wifi_ap_record_t ap;
@@ -648,7 +658,10 @@ static void lesson_candidate(const std::string& raw, const std::string& goal) {
   for (int i = 0; i < s_lessonN; i++) {
     if (s_lessons[i].text != t) continue;
     if (s_lessons[i].state == 0) {
-      if (s_lessons[i].goal.empty() && !g.empty()) s_lessons[i].goal = g;   // 补挂来源
+      if (s_lessons[i].goal.empty() && !g.empty()) {
+        s_lessons[i].goal = g;   // 补挂来源目标
+        lessons_save();          // 补挂也要落盘：此前只改 RAM，重启即丢（审计 P2）
+      }
       return;   // 已在候选区
     }
     if (s_lessons[i].state == 1) return;   // 已转正：不降级
@@ -715,6 +728,10 @@ static void lesson_refute(const std::string& goalText) {
       continue;
     s_lessons[i].state = 0;
     s_lessons[i].hits = 1;
+    // 降级=重新进入观察期：ts 必须刷新到此刻，否则沿用转正前的原始候选 ts
+    // 会被 lessons_expire 的"候选 14 天过期"提前删掉（审计 P2）
+    s_lessons[i].ts = (uint32_t)time(nullptr);
+    if (s_lessons[i].ts <= 1700000000) s_lessons[i].ts = 0;   // 时钟未同步：置 0（过期检查跳过，同 lesson_candidate）
     s_refuteStreak++;   // P1-2：转正教训被反证=自改依据出错的信号，连击门控晨间整理
     changed = true;
     memory.logEvent("event", "【教训回退】「" + utf8_cut(goalText, 24) +
@@ -1235,6 +1252,7 @@ static void drain_notes() {
       s_pendingSay.clear();   // 主人抢了话头：心声不必再送
       // P1-4 自定目标：主人明确同意 → 最新提案进目标板
       if (is_goal_accept(text)) {
+        laapSnapMake("goals", true);   // P0-3：提案入板=goals 写入点，先拍后写（审计 P2 补缺口）
         std::string ptext;
         if (mind.acceptLatestProposal(&ptext, (uint32_t)time(nullptr)))
           memory.logEvent("event", "【目标入板】主人同意，目标「" + utf8_cut(ptext, 40) +
@@ -1307,6 +1325,7 @@ static void drain_notes() {
           if (settleGoal < 0) {
             memory.logEvent("event", "【目标离场】结算时目标已不在活跃表中：「" +
                                          utf8_cut(settleText, 30) + "」。");
+            s_smIdleSettle = false;   // 离场分支也要清结算位：残留会让下次魂会契约带错误的"上次你没写回"警告（审计 P2）
           } else {
           std::string gtext, prog, next;
           if (mind.goalBrief(settleGoal, gtext, prog, next)) {
@@ -1372,6 +1391,7 @@ static void drain_notes() {
       break;
     }
     case 5:   // MCP：新目标
+      laapSnapMake("goals", true);   // P0-3：目标登记=goals 写入点，先拍后写（审计 P2 补缺口）
       if (mind.addIntent(text, (uint32_t)time(nullptr)))
         ESP_LOGI(TAG, "MCP 新目标：「%s」", text.c_str());
       break;
@@ -1411,7 +1431,9 @@ static void drain_notes() {
       int rr = memory.relationsApply(sec[2]); // 关系抽取（偏好|承诺|边界）
       if (sec[3].size() >= 8) memory.setSemantic(sec[3]);   // 新自我总结
       // 行号保护窗口关闭：整理变更已执行完，恢复淘汰重写资格
+      // （ms 一并清零：配合 30 分钟兜底处的 ms!=0 守卫，防陈旧时间戳误判）
       s_reviewActive = false;
+      s_reviewActiveMs = 0;
       memory.setRewriteSuspend(false);
       ESP_LOGI(TAG, "晨间整理：情绪改 %d 条，关系 +%d 条，总结 %uB%s",
                mm, rr, (unsigned)sec[3].size(), gate ? "" : "（门控：只增不删）");
@@ -1576,9 +1598,10 @@ static void life_task(void*) {
     // ---- P1/P2 日检：提案/候选教训过期（每天 4 点一次）----
     // 晨间整理行号保护窗口的 30 分钟兜底：云端拿了素材但没来 apply（掉线/拒答）
     // 时不许永久挂起淘汰重写
-    if (s_reviewActive && s_reviewActiveMs != 0 &&
-        nowMs - s_reviewActiveMs > 30UL * 60000UL) {
+    if (s_reviewActive && s_reviewActiveMs.load() != 0 &&
+        nowMs - s_reviewActiveMs.load() > 30UL * 60000UL) {
       s_reviewActive = false;
+      s_reviewActiveMs = 0;   // 关窗清零（语义：active=false 且 ms=0）
       memory.setRewriteSuspend(false);
       ESP_LOGW(TAG, "晨间整理窗口 30 分钟未 apply，解除行号保护（淘汰重写恢复）");
     }
@@ -1798,10 +1821,25 @@ static void life_task(void*) {
         snap += ",\"organism\":\"" + json_escape(organism.line()) + "\"";
         snap += ",\"owner_rhythm\":\"" + json_escape(owner_rhythm_line()) + "\"";
         snap += "}";
+      } else {
+        // 尾字符守卫失败=worldJson 截断/损坏：赋最小错误 JSON 让云端可见故障标记。
+        // （不赋值会让 s_statusSnap 停留上一拍旧值=快照冻结、故障不可见，审计 P2）
+        snap = "{\"error\":\"snap_truncated\"}";
       }
       std::lock_guard<std::mutex> g(s_snapMux);
       s_statusSnap = snap;
       s_intentsSnap = std::move(intentsNow);   // 目标表快照（MCP add_intent 去重读）
+    }
+    // ---- 队列化快照恢复（审计 P1）：面板恢复请求由 httpd 入队（laapSnapRequestRestore），
+    // 此处（get_status 快照刷新之后）单写者取走执行——与 goals/rules/lessons 等全部
+    // 自我文件写点天然串行，消除 httpd 直改文件的跨任务竞态
+    {
+      int rq = laapSnapTakeRestoreRequest();
+      if (rq >= 0) {
+        ESP_LOGW(TAG, "执行队列化快照恢复 idx=%d（心跳上下文，写点串行）", rq);
+        bool ok = laapSnapRestoreByIndex(rq);
+        ESP_LOGW(TAG, "队列化快照恢复 idx=%d 执行完毕（%s）", rq, ok ? "成功" : "失败");
+      }
     }
     // ---- 黑匣子喂狗：本拍结束，把"此刻在干什么"写进 RTC（跨重启保持）----
     // R0 学习进度随拍节流落盘（2 分钟一次；预测连续性跨重启）

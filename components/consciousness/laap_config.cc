@@ -1,7 +1,17 @@
+// ============================================================
+// LAAP 配置（NVS 持久化；缺键=默认值）。
+// 并发约定：cfg 有两个运行时写方——MCP consciousness.tune 与
+// Web /api/config POST，二者一律经 cfg_set_field() 写入（static
+// std::mutex 做写写互斥，逐 key clamp 后赋值）。读侧（laap_life
+// 心跳每拍读）无锁是既定取舍：Xtensa 32 位对齐读不撕裂，且
+// 读频率远高于写，加锁不划算。
+// ============================================================
 #include "laap_config.h"
 #include <nvs_flash.h>
 #include <nvs.h>
 #include <esp_log.h>
+#include <cstring>
+#include <mutex>
 
 static const char* TAG = "laap_cfg";
 static const char* NS = "laap";
@@ -9,6 +19,11 @@ static const char* NS = "laap";
 namespace laap {
 
 Config cfg;
+
+// 写写互斥锁：仅护 cfg 的运行时字段写入，不护 load()（load 只在
+// 启动期、任务起来之前调用）与 save()（各写方调完 cfg_set_field
+// 后自行决定是否持久化）。
+static std::mutex s_cfg_mtx;
 
 // 载入后夹取合法域（防 NVS 残留/手改越界）
 static void clamp_cfg(Config& c) {
@@ -18,6 +33,28 @@ static void clamp_cfg(Config& c) {
   if (c.quietStart < 0 || c.quietStart > 23) c.quietStart = 23;
   if (c.quietEnd < 0 || c.quietEnd > 23) c.quietEnd = 6;
   if (c.screenOffMin > 240) c.screenOffMin = 240;
+}
+
+bool cfg_set_field(const char* key, long v) {
+  // clamp 边界与 main/laap_web.cc 旧 apply_cfg_field 一致（写侧真源迁移）
+  if (key == nullptr) return false;
+  std::lock_guard<std::mutex> lk(s_cfg_mtx);
+  if (strcmp(key, "express_cd_min") == 0) {
+    cfg.expressCdMin = (uint32_t)(v < 0 ? 0 : v > 240 ? 240 : v);
+  } else if (strcmp(key, "idle_silence_min") == 0) {
+    cfg.idleSilenceMin = (uint32_t)(v < 0 ? 0 : v > 1440 ? 1440 : v);
+  } else if (strcmp(key, "idle_every_min") == 0) {
+    cfg.idleEveryMin = (uint32_t)(v < 0 ? 0 : v > 1440 ? 1440 : v);
+  } else if (strcmp(key, "quiet_start") == 0) {
+    cfg.quietStart = (int)(v < 0 ? 0 : v > 23 ? 23 : v);
+  } else if (strcmp(key, "quiet_end") == 0) {
+    cfg.quietEnd = (int)(v < 0 ? 0 : v > 23 ? 23 : v);
+  } else if (strcmp(key, "screen_off_min") == 0) {
+    cfg.screenOffMin = (uint32_t)(v < 0 ? 0 : v > 240 ? 240 : v);
+  } else {
+    return false;
+  }
+  return true;
 }
 
 bool Config::load() {

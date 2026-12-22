@@ -4,6 +4,7 @@
 #include <cstring>
 #include <cstdio>
 #include <ctime>
+#include <atomic>
 #include <esp_log.h>
 
 static const char* TAG = "laap_snap";
@@ -188,6 +189,25 @@ bool laapSnapRestoreByIndex(int idx) {
   if (idx < 0 || idx >= SNAP_N * SNAP_KEEP) return false;
   int file = idx / SNAP_KEEP, ver = idx % SNAP_KEEP + 1;
   return laapSnapRestore(SNAPS[file].name, ver);
+}
+
+// ---- 队列化恢复（审计 P1，2026-12-22）：httpd 直接执行恢复与心跳写点（淘汰重写/
+// lessons_save/goal_update…）零互斥，恢复中途并发写自我文件=内容竞争。改为 httpd
+// 只入队、心跳拍尾单写者取走执行（心跳上下文与所有写点天然串行）。
+// SNAP_N 未导出：边界判断留在本文件内，请求时即拒非法 idx。
+// 单槽 int（新请求覆盖旧请求足够——面板一次只发起一路恢复），-1=无请求
+static std::atomic<int> s_restoreReq{-1};
+
+void laapSnapRequestRestore(int idx) {
+  if (idx < 0 || idx >= SNAP_N * SNAP_KEEP) {
+    ESP_LOGW(TAG, "恢复请求 idx=%d 越界（合法 0..%d），已拒绝", idx, SNAP_N * SNAP_KEEP - 1);
+    return;
+  }
+  s_restoreReq.store(idx, std::memory_order_release);
+}
+
+int laapSnapTakeRestoreRequest() {
+  return s_restoreReq.exchange(-1, std::memory_order_acq_rel);
 }
 
 }  // namespace laap

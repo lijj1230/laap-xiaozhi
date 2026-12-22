@@ -62,7 +62,8 @@ bool LaapR0::loadState() {
   for (int i = 0; i < NI && ok; i++)
     for (int j = 0; j < OUT && ok; j++) { float v; memcpy(&v, p + o, 4); o += 4; if (!fin(v)) ok = false; wOut[i][j] = v; }
   free(p);
-  if (!ok) return false;                          // 半毒 blob 不落地  for (int i = 0; i < N; i++) h_[i] = h[i];
+  if (!ok) return false;                          // 半毒 blob 不落地：任一字段校验失败整包弃用
+  for (int i = 0; i < N; i++) h_[i] = h[i];       // ESN 隐状态恢复（此前被并入上行行尾注释，重启后 h_ 恒零）
   for (int i = 0; i < NI; i++) { xPrev_[i] = xPrev[i]; pred_[i] = pred[i]; }
   for (int i = 0; i < NI; i++)
     for (int j = 0; j < OUT; j++) wOut_[i][j] = wOut[i][j];

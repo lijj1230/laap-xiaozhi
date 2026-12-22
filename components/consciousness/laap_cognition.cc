@@ -44,6 +44,19 @@ bool Cognition::loadEvolution() {
   n_.expression = grab("nEx", 0.35f);
   pleasure_     = grab("pl",  0.5f);
   trust         = grab("trust", 0.60f);   // M5：信任跨重启连续（关系是长期的）
+  // 装载后逐项钳位到 [0,1]：evolution.json 截断/手改可能给出越界值，直接进
+  // PSI 稳态化会污染整条动力学。begin() 与 reloadEvolution() 都走本函数，
+  // 此处钳位即覆盖所有装载路径（trustUpdate 的钳位只管运行期写入，审计 P2）
+  openness_ = clampf(openness_, 0, 1);
+  sociability_ = clampf(sociability_, 0, 1);
+  sensitivity_ = clampf(sensitivity_, 0, 1);
+  n_.energy = clampf(n_.energy, 0, 1);
+  n_.curiosity = clampf(n_.curiosity, 0, 1);
+  n_.social = clampf(n_.social, 0, 1);
+  n_.security = clampf(n_.security, 0, 1);
+  n_.expression = clampf(n_.expression, 0, 1);
+  pleasure_ = clampf(pleasure_, 0, 1);
+  trust = clampf(trust, 0, 1);
   // R3 预期精度跨重启连续（expEma/expN hex blob，30 字符）——expectEmaLoad/Blob
   // 此前零调用=主人作息→预期应验率的慢学习每次重启归零（审计 2026-12-21 P2）
   auto grabHex = [&](const char* k, uint8_t* out, int bytes) {
@@ -51,6 +64,8 @@ bool Cognition::loadEvolution() {
     size_t i = s.find(pat);
     if (i == std::string::npos) return false;
     i += pat.size();
+    // 尾界校验：文件截断时剩余内容不足 2*bytes 位 hex 会越界读（UB）
+    if (i + (size_t)bytes * 2 > s.size()) return false;
     for (int b = 0; b < bytes; b++) {
       unsigned v = 0;
       for (int nib = 0; nib < 2; nib++) {
@@ -239,7 +254,9 @@ void Cognition::loadGoals() {
         if (nx == std::string::npos) break;
         sp = nx + 1;
       }
-      if (sc >= 10 && sec[2] == "2") {
+      // 段数≥10 一律按 v2 兜底解析：sec[2]（版本位）损坏≠"2" 时若错落 v1 分支，
+      // next/prog/text 会整体错位读空 → 目标重启即丢（审计 P2）
+      if (sc >= 10) {
         gr.status = (uint8_t)atoi(sec[0].c_str());
         gr.lastWorked = (uint32_t)strtoul(sec[1].c_str(), nullptr, 10);
         gr.workN = (uint16_t)strtoul(sec[3].c_str(), nullptr, 10);
@@ -795,13 +812,7 @@ void Cognition::trustUpdate(float dPos, float dNeg) {
   trust = clampf(trust, 0, 1);
 }
 
-void Cognition::onLetdown(float expectation01) {
-  float importance = 0.5f + sociability_ * 0.5f;
-  letdown = clampf(expectation01 * importance, 0, 1);
-  pleasure_ *= (1.0f - 0.4f * letdown);
-  n_.security += 0.10f * letdown;
-  valence_ = clampf(valence_ * (1.0f - 0.35f * letdown), 0.0f, 1.0f);
-}
+// onLetdown 已删（2026-12-21 审计：全工程零调用死接口，且对 security 无钳位）
 
 void Cognition::valenceNudge(float d) {
   valence_ = clampf(valence_ + d, 0.0f, 1.0f);
@@ -1047,6 +1058,9 @@ void Cognition::expectEmaBlob(uint8_t* out) {
 }
 
 void Cognition::expectOutcome(bool fulfilled) {
+  // 无在途预期直接返回：不写 expLastTxt_（否则会被"没什么可预期"占位文案
+  // 污染，get_status 的 expect_last 显示假结算，审计 P2）
+  if (expCat_ == EXP_NONE) return;
   expLastTxt_ = std::string(kExpectCn[expCat_]) + (fulfilled ? "——应验了" : "——落空了");
   float prec = expectPrecision(expCat_);
   if (expCat_ != EXP_NONE && expCat_ <= EXP_WORLD_QUIET) {

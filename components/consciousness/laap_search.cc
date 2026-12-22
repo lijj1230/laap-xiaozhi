@@ -265,11 +265,6 @@ std::string LaapSearch::search(const std::string& query, int maxHit, int maxLen)
   }
   std::lock_guard<std::mutex> g(mux_, std::adopt_lock);
   lastError.clear();
-  // P1-3 日预算：超限返回说明文本（云端可读可转述，不是静默失败）
-  if (!search_budget_take()) {
-    lastError = "今日搜索预算已用完";
-    return "（搜索预算用完了，请改用自己的知识回答，明天再试检索。）";
-  }
   // 堆门禁：内部堆最大块 < TLS 握手需求时不点火（软失败让云端降级回答）；
   // 日志带实际块值，便于随版本标定
   {
@@ -286,6 +281,13 @@ std::string LaapSearch::search(const std::string& query, int maxHit, int maxLen)
     lastError = "空查询";
     ESP_LOGW(TAG, "搜索被调但 query 为空（云端没按 schema 传参？）");
     return "";
+  }
+  // P1-3 日预算：超限返回说明文本（云端可读可转述，不是静默失败）。
+  // 扣账放在全部门禁通过之后、实际发起 HTTP 之前——堆紧张/空查询的拒绝
+  // 路径不得扣账（审计 2026-12-21 P1：旧位置门禁拒绝也扣，白烧当日额度）
+  if (!search_budget_take()) {
+    lastError = "今日搜索预算已用完";
+    return "（搜索预算用完了，请改用自己的知识回答，明天再试检索。）";
   }
   std::string url = "https://cn.bing.com/search?q=" + url_encode(query) + "&mkt=zh-CN";
   // 响应缓冲放 PSRAM（64KB 大块不占内部堆——内部堆留给 TLS 握手；malloc 判空，
@@ -356,6 +358,18 @@ std::string LaapSearch::searchPapers(const std::string& query, int maxPapers, in
   }
   std::lock_guard<std::mutex> g(mux_, std::adopt_lock);
   lastError.clear();
+  // 堆门禁（与 search 同款，审计 2026-12-21 P2）：内部堆最大块 < TLS 握手需求
+  // 时不点火；低堆路径返回可读降级文本语义（空串+lastError），不扣预算
+  {
+    uint32_t blk = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (blk < HEAP_FLOOR) {
+      char e[80];
+      snprintf(e, sizeof(e), "堆紧张，论文检索跳过（最大块%uB）", (unsigned)blk);
+      lastError = e;
+      ESP_LOGW(TAG, "%s", lastError.c_str());
+      return "";
+    }
+  }
   // P1-3 日预算（与 web_search 同账本）
   if (!search_budget_take()) {
     lastError = "今日搜索预算已用完";

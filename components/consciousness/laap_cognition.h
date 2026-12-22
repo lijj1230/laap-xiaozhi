@@ -149,7 +149,7 @@ public:
   // ---- 信任 ----
   float trust = 0.60f;
   void trustUpdate(float dPos, float dNeg);
-  void onLetdown(float expectation01);
+  // onLetdown 已删（2026-12-21 审计：全工程零调用死接口）
   float letdown = 0;
 
   const Needs& needs() const { return n_; }
