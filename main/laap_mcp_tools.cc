@@ -362,8 +362,8 @@ void laap_register_consciousness_tools() {
                 "idx = the candidate number shown in skill_props; good = true only if at "
                 "least 2/3 replayed scenarios would genuinely benefit from the recipe; "
                 "otherwise false. One verdict per candidate — do not re-judge.",
-                PropertyList({Property("idx", kPropertyTypeInteger, 0, 1, 3),
-                              Property("good", kPropertyTypeBoolean, false)}),
+                PropertyList({Property("idx", kPropertyTypeInteger, 1, 3),
+                              Property("good", kPropertyTypeBoolean)}),
                 [](const PropertyList& properties) -> ReturnValue {
                     std::string out = laap::life_judge_skill(
                         properties["idx"].value<int>(),

@@ -430,9 +430,14 @@ bool Ota::Upgrade(const std::string& firmware_url, std::function<void(int progre
     }
 
     size_t content_length = http->GetBodyLength();
-    if (content_length == 0) {
-        ESP_LOGE(TAG, "版本源未提供 content-length（chunked 响应不支持）");
-        return false;
+    bool size_known = content_length > 0;
+    // CDN 节点对同一文件会间歇返回 chunked（无 Content-Length，2026-12-22 实测把
+    // 2.7.2 设备挡在升级循环里）。读循环本身透明兼容，只需把总量上限与进度基准
+    // 改用分区槽大小；esp_ota_end 的镜像完整性校验兜底不完整数据
+    const size_t expect_total = size_known ? content_length : update_partition->size;
+    if (!size_known) {
+        ESP_LOGW(TAG, "响应无 content-length（chunked），按分区槽 %u B 为上限流式下载",
+                 (unsigned)expect_total);
     }
 
     // 16KB 缓冲放 PSRAM（2026-12-22）：4KB 内部堆缓冲实测 ~60KB/s（每 TLS 往返
@@ -467,8 +472,9 @@ bool Ota::Upgrade(const std::string& firmware_url, std::function<void(int progre
         total_read += n;
         buffer_offset += n;
         if (esp_timer_get_time() - last_calc_time >= 1000000 || n == 0) {
-            size_t progress = total_read * 100 / content_length;
-            ESP_LOGI(TAG, "Progress: %u%% (%u/%u), Speed: %uB/s", progress, total_read, content_length, recent_read);
+            size_t progress = expect_total ? total_read * 100 / expect_total : 0;
+            if (progress > 100) progress = 100;
+            ESP_LOGI(TAG, "Progress: %u%% (%u/%u), Speed: %uB/s", progress, total_read, (unsigned)expect_total, recent_read);
             if (callback) {
                 callback(progress, recent_read);
             }
@@ -496,6 +502,14 @@ bool Ota::Upgrade(const std::string& firmware_url, std::function<void(int progre
         }
 
         // Write to flash when buffer is full (4KB) or it's the last chunk
+        if (total_read > expect_total) {
+            // 上限保护：chunked/异常响应写爆分区槽前中止（update_handle 仅在
+            // begin 成功后有效，未 begin 时不能 abort）
+            ESP_LOGE(TAG, "下载数据超分区槽上限（%u B），中止升级", (unsigned)expect_total);
+            if (update_handle) esp_ota_abort(update_handle);
+            heap_caps_free(buffer);
+            return false;
+        }
         bool is_last_chunk = (n == 0);
         if (buffer_offset == page_size || (is_last_chunk && buffer_offset > 0)) {
             auto err = esp_ota_write(update_handle, buffer, buffer_offset);
