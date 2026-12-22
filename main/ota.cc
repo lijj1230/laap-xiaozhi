@@ -435,8 +435,16 @@ bool Ota::Upgrade(const std::string& firmware_url, std::function<void(int progre
         return false;
     }
 
-    constexpr size_t PAGE_SIZE = 4096;
-    char* buffer = (char*)heap_caps_malloc(PAGE_SIZE, MALLOC_CAP_INTERNAL);
+    // 16KB 缓冲放 PSRAM（2026-12-22）：4KB 内部堆缓冲实测 ~60KB/s（每 TLS 往返
+    // 一小片的读取粒度瓶颈），粒度×4 后 ~200KB/s 级；PSRAM 失败退回 4KB 内部堆
+    constexpr size_t PAGE_SIZE_BIG = 16384;
+    constexpr size_t PAGE_SIZE_SMALL = 4096;
+    size_t page_size = PAGE_SIZE_BIG;
+    char* buffer = (char*)heap_caps_malloc(PAGE_SIZE_BIG, MALLOC_CAP_SPIRAM);
+    if (buffer == nullptr) {
+        page_size = PAGE_SIZE_SMALL;
+        buffer = (char*)heap_caps_malloc(PAGE_SIZE_SMALL, MALLOC_CAP_INTERNAL);
+    }
     if (buffer == nullptr) {
         ESP_LOGE(TAG, "Failed to allocate buffer");
         return false;
@@ -446,7 +454,7 @@ bool Ota::Upgrade(const std::string& firmware_url, std::function<void(int progre
     size_t total_read = 0, recent_read = 0;
     auto last_calc_time = esp_timer_get_time();
     while (true) {
-        auto ret = http->Read(buffer + buffer_offset, PAGE_SIZE - buffer_offset);
+        auto ret = http->Read(buffer + buffer_offset, page_size - buffer_offset);
         if (!ret) {
             ESP_LOGE(TAG, "Failed to read HTTP data: %s", ret.error().ToString().c_str());
             heap_caps_free(buffer);
@@ -489,7 +497,7 @@ bool Ota::Upgrade(const std::string& firmware_url, std::function<void(int progre
 
         // Write to flash when buffer is full (4KB) or it's the last chunk
         bool is_last_chunk = (n == 0);
-        if (buffer_offset == PAGE_SIZE || (is_last_chunk && buffer_offset > 0)) {
+        if (buffer_offset == page_size || (is_last_chunk && buffer_offset > 0)) {
             auto err = esp_ota_write(update_handle, buffer, buffer_offset);
             if (err != ESP_OK) {
                 ESP_LOGE(TAG, "Failed to write OTA data: %s", esp_err_to_name(err));
