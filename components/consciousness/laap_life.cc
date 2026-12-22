@@ -66,7 +66,6 @@ static std::string s_statusSnap = "{}";
 // 目标表快照（心跳同写者维护；MCP add_intent 去重直答读它——云端对同一目标
 // 重复调 add_intent 时必须拿到 false 才能停：训练题"说说你想查证的当目标"曾把
 // 模型自己答案里的"我想…"反复喂回 add_intent，形成 调用→重生成→再调用 死循环）
-static std::string s_intentsSnap;
 // 宿主注入回调（main 提供）：把想说的话经 listen-detect 发给云端，云 LLM+TTS 出声
 static bool (*s_hostSay)(const std::string&) = nullptr;
 // 主控内置 die 温传感器（启动时装好；nullptr=不可用，此时 bodyTempC=0 即未知）
@@ -1828,7 +1827,7 @@ static void life_task(void*) {
       }
       std::lock_guard<std::mutex> g(s_snapMux);
       s_statusSnap = snap;
-      s_intentsSnap = std::move(intentsNow);   // 目标表快照（MCP add_intent 去重读）
+      // intentsNow 已并入 snap 的 "intents" 字段；原 s_intentsSnap 缓存全工程零读（审计 2026-12-22 移除）
     }
     // ---- 队列化快照恢复（审计 P1）：面板恢复请求由 httpd 入队（laapSnapRequestRestore），
     // 此处（get_status 快照刷新之后）单写者取走执行——与 goals/rules/lessons 等全部
