@@ -46,6 +46,11 @@ bool life_record_insight(const std::string& insight);
 bool life_teach_skill(const std::string& trigger, const std::string& instruction);
 std::string life_apply_rules(const std::string& rulesText);   // 合并语义；返回当前完整规则表
 std::string life_add_intent(const std::string& text);         // 返回可读结果（含"已存在"）
+// ---- C4 自生技能闭环（v2.9.0）：云端提案→回放验证→试用结算→A/B 退役 ----
+std::string life_propose_skill(const std::string& trigger, const std::string& instruction,
+                               const std::string& why);       // 入候选区（含查重/容量/自指防护）
+std::string life_judge_skill(int idx, bool good);             // 回放验证裁决（内部带元认知门控+快照+留痕）
+std::string life_retire_skill(const std::string& trigger);    // 主人/面板手动退役自生技能
 
 // ---- 意向内部通道：思考/整理只在内核留记录，不出声（2026-11-13 定案）----
 // goal_context/goal_update MCP 后端

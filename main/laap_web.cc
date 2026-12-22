@@ -12,6 +12,7 @@
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <esp_ota_ops.h>
+#include <nvs.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
@@ -181,7 +182,18 @@ summary:hover{color:var(--fg)}
    <div><div class="hint" style="margin-bottom:5px">技能（一行一条「触发词|指令」，触发词 2~10 字、指令 ≤30 字）</div>
    <textarea id="stext" rows="3"></textarea>
    <div class="actions" style="margin-top:6px"><button class="mini" onclick="postSkills()">教授技能</button><span id="smsg" class="ok"></span></div></div>
-  </div></details></section>
+  </div></details>
+  <details><summary>自生技能候选区 / 改进提案令牌</summary>
+   <div style="margin-top:10px">
+    <div class="hint" style="margin-bottom:5px">技能候选（设备从目标工作里自己总结的做法，回放验证通过或你手动接受后进入试用）</div>
+    <pre id="skillcands" style="max-height:120px"></pre>
+    <div class="actions"><input id="candidx" type="number" placeholder="序号" style="width:88px"><button class="mini" onclick="acceptCand()">接受</button><button class="ghost mini" onclick="rejectCand()">弃</button><span id="candmsg" class="ok"></span></div>
+   </div>
+   <div style="margin-top:12px">
+    <div class="hint" style="margin-bottom:5px">Gitee 改进提案令牌（设备把固件改进想法自主上传到 laap-ota/insights/，供工程助手收割；令牌只存设备本地 NVS，永不回显）</div>
+    <div class="actions"><input id="instok" type="password" style="flex:1" placeholder="粘贴 Gitee 私人令牌"><button class="mini" onclick="saveToken()">保存</button><span id="tokmsg" class="ok"></span></div>
+   </div>
+  </details></section>
 
 <section class="card"><h2><span class="h-en">Firmware</span>固件更新</h2>
  <div class="actions" style="margin-top:0"><input id="fwfile" type="file" accept=".bin" style="flex:1"><button onclick="upOta()">上传并刷写</button></div>
@@ -267,6 +279,7 @@ function renderStatus(s){
  $('props').innerHTML=s.goal_proposals
   ?'<div class="props">待确认提案 · '+esc(s.goal_proposals)+'</div>'
   :'<div class="props dim">（没有待确认的提案）</div>';
+ $('skillcands').textContent=s.skill_props||'（没有待验证的技能候选）';
 }
 function renderInner(s){
  let h='';
@@ -316,6 +329,21 @@ async function doPaperSearch(){const q=$('q').value;if(!q)return;$('mres').textC
 async function acceptProp(){try{const r=JSON.parse(await j('/api/proposals?accept=1',{method:'POST'}));$('propmsg').textContent=r.done?'已入目标板：'+r.accepted:'（没有可接受的提案）';poll();setTimeout(()=>$('propmsg').textContent='',3000)}catch(e){$('propmsg').textContent='失败'}}
 async function dropProp(){try{await j('/api/proposals?drop=1',{method:'POST'});$('propmsg').textContent='已删最新';poll();setTimeout(()=>$('propmsg').textContent='',2000)}catch(e){$('propmsg').textContent='失败'}}
 async function clearProps(){if(!confirm('清空全部待确认提案？'))return;try{await j('/api/proposals?clear=1',{method:'POST'});$('propmsg').textContent='已清空';poll();setTimeout(()=>$('propmsg').textContent='',2000)}catch(e){$('propmsg').textContent='失败'}}
+async function acceptCand(){const i=$('candidx').value;if(i===''){$('candmsg').textContent='先填序号';return}
+ try{const r=JSON.parse(await j('/api/skill_props?accept='+encodeURIComponent(i),{method:'POST'}));
+  if(r.error){$('candmsg').textContent=r.error;return}   // 审计修复：错误响应当成功展示
+  $('candmsg').textContent=r.msg||'已处理';$('candidx').value='';poll();setTimeout(()=>$('candmsg').textContent='',3000)}catch(e){$('candmsg').textContent='失败'}}
+async function rejectCand(){const i=$('candidx').value;if(i===''){$('candmsg').textContent='先填序号';return}
+ try{const r=JSON.parse(await j('/api/skill_props?reject='+encodeURIComponent(i),{method:'POST'}));
+  if(r.error){$('candmsg').textContent=r.error;return}
+  $('candmsg').textContent=r.msg||'已弃';$('candidx').value='';poll();setTimeout(()=>$('candmsg').textContent='',3000)}catch(e){$('candmsg').textContent='失败'}}
+async function saveToken(){const t=$('instok').value;if(!t){$('tokmsg').textContent='先粘贴令牌';return}
+ try{const r=await fetch('/api/ins_token',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'token='+encodeURIComponent(t)});
+  const j2=await r.json();
+  if(j2.ok){$('tokmsg').textContent='已保存 · 令牌已配置'}   // 审计修复：保存后立即刷新状态
+  else $('tokmsg').textContent=j2.error||'失败';
+  $('instok').value='';setTimeout(()=>$('tokmsg').textContent='',4000)}catch(e){$('tokmsg').textContent='失败'}}
+async function loadTokState(){try{const r=JSON.parse(await j('/api/ins_token'));if($('tokmsg').textContent==='')$('tokmsg').textContent=r.configured?'令牌已配置':'未配置令牌'}catch(e){}}
 async function loadChat(){try{const t=JSON.parse(await j('/api/chat?n=120')).text;
  const rows=t.split('\n').filter(Boolean).reverse();
  $('chat').textContent=rows.join('\n');
@@ -454,7 +482,7 @@ async function postRules(){const t=$('rtext').value;if(!t.trim()){$('rmsg').text
 async function postSkills(){const t=$('stext').value;if(!t.trim()){$('smsg').textContent='先填技能文本';return}
  try{const r=JSON.parse(await j('/api/skills',{method:'POST',headers:{'Content-Type':'text/plain'},body:t}));
  $('smsg').textContent='已教 '+r.taught+' 条';if(r.taught>0){$('stext').value='';loadPrompt()}}catch(e){$('smsg').textContent='失败'}}
-poll();loadCfg();loadChat();loadPrompt();loadSnaps();setInterval(poll,5000);
+poll();loadCfg();loadChat();loadPrompt();loadSnaps();loadTokState();setInterval(poll,5000);
 </script></body></html>)HTML";
 
 // ---------------- 工具 ----------------
@@ -781,6 +809,78 @@ static esp_err_t h_proposals_post(httpd_req_t* req) {
   return send_json(req, out);
 }
 
+// POST /api/skill_props?accept=N|reject=N|retire=<触发词>：C4 自生技能的人工处理
+// （主人接受=跳过回放直接进试用——主人的判断高于云 LLM 的回放裁决）
+static esp_err_t h_skill_props_post(httpd_req_t* req) {
+  // 审计修复：原 q[96] 装不下最长触发词的 retire 查询（30B 触发词 URL 编码后
+  // 90+ 字符 → 截断 → 解析全败 → 退役无声失败）
+  char q[192] = {0};
+  std::string msg;
+  if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
+    char v[48] = {0};
+    if (httpd_query_key_value(q, "accept", v, sizeof(v)) == ESP_OK) {
+      long idx = strtol(v, nullptr, 10);
+      msg = laap::life_judge_skill((int)idx, true);
+      if (msg.empty()) msg = "候选序号无效";
+      ESP_LOGI(TAG, "面板接受技能候选 #%s", v);
+    } else if (httpd_query_key_value(q, "reject", v, sizeof(v)) == ESP_OK) {
+      long idx = strtol(v, nullptr, 10);
+      msg = laap::life_judge_skill((int)idx, false);
+      if (msg.empty()) msg = "候选序号无效";
+      ESP_LOGI(TAG, "面板弃技能候选 #%s", v);
+    } else if (httpd_query_key_value(q, "retire", v, sizeof(v)) == ESP_OK) {
+      msg = laap::life_retire_skill(v);
+      ESP_LOGI(TAG, "面板退役技能：%s", msg.c_str());
+    }
+  }
+  if (msg.empty()) return send_json(req, "{\"error\":\"use ?accept=N|reject=N|retire=<trig>\"}");
+  std::string out = "{\"msg\":\"" + laap::json_escape(laap::utf8_cut(msg, 100)) + "\"}";
+  return send_json(req, out);
+}
+
+// POST /api/ins_token：C4 Level3 的 Gitee 令牌配置（body: token=<token>）。
+// 只写 NVS("laap","insTok")，永不回显；GET 用返回是否已配置。
+static esp_err_t h_ins_token(httpd_req_t* req) {
+  if (req->method == HTTP_GET) {
+    // 审计修复：原 tok[8] 连最短合法令牌都装不下，nvs_get_str 恒返回
+    // NVS_INVALID_LENGTH → 永远显示"未配置"。放大缓冲 + 长度错误视为已配置
+    char tok[80] = {0};
+    size_t len = sizeof(tok);
+    bool ok = false;
+    nvs_handle_t h;
+    if (nvs_open("laap", NVS_READONLY, &h) == ESP_OK) {
+      esp_err_t e = nvs_get_str(h, "insTok", tok, &len);
+      ok = (e == ESP_OK && tok[0] != '\0') || e == ESP_ERR_NVS_INVALID_LENGTH;
+      nvs_close(h);
+    }
+    return send_json(req, std::string("{\"configured\":") + (ok ? "true" : "false") + "}");
+  }
+  // POST：整读 body（≤128B），键值对 token=xxx（httpd_query_key_value 同用）
+  char buf[160] = {0};
+  int len = 0;
+  int remaining = req->content_len;
+  if (remaining > (int)sizeof(buf) - 1) remaining = (int)sizeof(buf) - 1;
+  while (len < remaining) {
+    int r = httpd_req_recv(req, buf + len, remaining - len);
+    if (r <= 0) break;
+    len += r;
+  }
+  drain_body(req, len);
+  buf[len > 0 ? len : 0] = 0;
+  char v[80] = {0};
+  if (httpd_query_key_value(buf, "token", v, sizeof(v)) != ESP_OK || v[0] == '\0')
+    return send_json(req, "{\"error\":\"missing token\"}");
+  if (strlen(v) < 20) return send_json(req, "{\"error\":\"token too short\"}");
+  nvs_handle_t h;
+  if (nvs_open("laap", NVS_READWRITE, &h) != ESP_OK)
+    return send_json(req, "{\"error\":\"nvs open failed\"}");
+  nvs_set_str(h, "insTok", v);
+  bool ok = nvs_commit(h) == ESP_OK;
+  nvs_close(h);
+  ESP_LOGI(TAG, "Gitee 改进提案令牌已更新（长度 %u，不回显）", (unsigned)strlen(v));
+  return send_json(req, ok ? "{\"ok\":true}" : "{\"error\":\"nvs commit failed\"}");
+}
+
 // GET /api/snapshots：自我快照清单；POST /api/snapshots?restore=<全局序号>：
 // 请求恢复到快照（0=semantic v1 … 全局顺序 = 文件序×3 + (v-1)，见 laap_snap.cc）。
 // handler 只入队（严格校验序号），实际恢复由心跳拍执行（约 10 秒内，日志在
@@ -860,7 +960,8 @@ static void web_task(void*) {
   }
   httpd_config_t conf = HTTPD_DEFAULT_CONFIG();
   conf.server_port = 8080;        // 80 留给配网模式（WifiConfigurationAp）
-  conf.max_uri_handlers = 16;     // 路由表 15 条——曾配 14，/api/ota 注册静默失败（2026-12-22 审查）
+  conf.max_uri_handlers = 19;     // 路由表 17 条 + 余量——曾配 14 静默丢 /api/ota（P0 教训），
+                                  // 2026-12-22 v2.9.0 新增 skill_props/ins_token×2；加路由先核此数
   conf.stack_size = 12288;   // OTA 流式写 + TLS 深调用路径余量（8192 曾贴顶，审计 P2）
   conf.lru_purge_enable = true;
   if (httpd_start(&s_server, &conf) != ESP_OK) {
@@ -881,6 +982,9 @@ static void web_task(void*) {
       {.uri = "/api/rules", .method = HTTP_POST, .handler = h_rules_post},
       {.uri = "/api/skills", .method = HTTP_POST, .handler = h_skills_post},
       {.uri = "/api/proposals", .method = HTTP_POST, .handler = h_proposals_post},
+      {.uri = "/api/skill_props", .method = HTTP_POST, .handler = h_skill_props_post},
+      {.uri = "/api/ins_token", .method = HTTP_GET, .handler = h_ins_token},
+      {.uri = "/api/ins_token", .method = HTTP_POST, .handler = h_ins_token},
       {.uri = "/api/snapshots", .method = HTTP_GET, .handler = h_snapshots},
       {.uri = "/api/snapshots", .method = HTTP_POST, .handler = h_snapshots},
       {.uri = "/api/ota", .method = HTTP_POST, .handler = h_ota_post},

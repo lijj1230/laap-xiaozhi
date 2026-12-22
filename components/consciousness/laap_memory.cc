@@ -357,6 +357,9 @@ static uint8_t importance_of(const char* role, const std::string& text) {
   if (text.find("【黑匣子】") != std::string::npos) imp = 5;
   else if (text.find("【进化提案】") != std::string::npos) imp = 5;   // PC 侧收割目标，永不低分
   else if (text.find("【研究笔记】") != std::string::npos) imp = 4;   // C4：研究结论是核心资产，禁止噪音化（审计修复）
+  else if (text.find("【技能转正】") != std::string::npos ||
+           text.find("【技能退役】") != std::string::npos ||
+           text.find("【技能提案】") != std::string::npos) imp = 4;   // C4：自生技能里程碑（噪音化教训继承）
   else if (text.find("【目标推进】") != std::string::npos ||
            text.find("【目标空转】") != std::string::npos ||
            text.find("【目标入板】") != std::string::npos ||

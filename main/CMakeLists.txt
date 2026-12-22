@@ -1123,6 +1123,8 @@ idf_component_register(SRCS ${SOURCES}
                         app_update
                         spi_flash
                         mbedtls
+                        esp_http_client
+                        nvs_flash
                         console
                         efuse
                         bt

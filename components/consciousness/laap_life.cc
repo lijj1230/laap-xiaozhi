@@ -360,6 +360,7 @@ std::string life_add_intent(const std::string& text) {
 static std::string s_sessionGoalText;    // 本会话围绕的目标正文；空=非目标会话
 static bool s_sessionIsWork = false;     // true=目标工作链（要求 goal_update 写回）
 static bool s_sessionWrote = false;      // 本会话内已见 goal_update 调用
+static std::string s_sessionTrialTrig;   // C4：本会话命中的试用技能触发词（结算用；空=无）
 static std::mutex s_sessMux;
 // 晨间整理挂起窗口（行号保护）：云端调 night_review_context 拿到的是绝对行号，
 // 思考期间 A/B 通道继续记账、episodes 越过 EP_MAX+50 会触发淘汰重写=行号整体
@@ -426,6 +427,53 @@ std::string life_propose_goal(const std::string& text) {
 
 // life_goal_take 已删（2026-12-21 审计：全工程零调用死 API，且其"按下标建会话账"
 // 语义与会话账正文化改造冲突）
+
+// ---- C4 自生技能闭环（v2.9.0）：提案后端 ----
+std::string life_propose_skill(const std::string& trigger, const std::string& instruction,
+                               const std::string& why) {
+  std::string err;
+  // 元认知门控：自我状态差时冻结技能提案（自改翻车的经典入口与晨间整理同源）
+  if (!metacog_gate()) {
+    return "未受理：设备侧统计显示自我状态不佳（成事率低/教训被连续反证），"
+           "此刻不适合沉淀新做法——先把当前目标推进做好。";
+  }
+  if (!skills.proposeSkill(trigger, instruction, why, err)) return err;
+  memory.logEvent("event", "【技能提案】「" + utf8_cut(sanitize_utf8(trigger), 24) +
+                               "」→ " + utf8_cut(sanitize_utf8(instruction), 40) +
+                               "（待回放验证）");
+  return "已入候选区，待回放验证（下一场魂会会从最近记忆里推演这条做法是否真的有用）。"
+         "不要重复提案。";
+}
+
+// 回放验证裁决（MCP judge_skill 后端）：云端在魂会里推演后回传结论。
+// good=true 进主表试用（记 Level2 基线），false 弃。写入点先拍快照。
+std::string life_judge_skill(int idx, bool good) {
+  // 元认知门控：自我状态差时冻结"接受新行为"（转正冻结，弃可以——同自改门控）
+  if (good && !metacog_gate())
+    return "未受理：设备侧统计显示自我状态不佳（成事率低/教训被连续反证），"
+           "此刻不适合启用新行为。候选保留在候选区，下次验证再说。";
+  laapSnapMake("skills", true);   // P0-3：技能写入点先强制快照
+  std::string out = skills.judgeCandidate(idx, good, (int)s_smTotal, (int)s_smIdleN);
+  if (out.empty()) return "未受理：候选序号无效（get_status 的 skill_props 里没有这一条）。";
+  if (out.rfind("拒", 0) == 0 || out.rfind("失败", 0) == 0) return out;   // 拒绝/失败：不带新留痕
+  std::string line = (out.rfind("转试用", 0) == 0)
+      ? "【技能转正·试用】回放验证通过，进入试用期（目标会话写回 2 次即转正）"
+      : "【技能退役·候选】回放验证未通过，候选已弃";
+  memory.logEvent("event", line);
+  return out == "转试用" ? "已进入试用期。之后它会随真实使用接受结算与指标监控。"
+                         : "已弃。不要重复提案同样的做法。";
+}
+
+// 主人/面板手动退役（自生技能的最终控制权在主人手里）
+std::string life_retire_skill(const std::string& trigger) {
+  laapSnapMake("skills", true);   // P0-3：技能写入点先强制快照（审计修复：原版先写后拍）
+  std::string out = skills.retireByTrig(utf8_cut(trigger, 30));
+  if (out.empty())
+    return "没有这条自生技能（主人亲手教的技能不走退役通道，重教覆盖即可）";
+  if (out.rfind("失败", 0) == 0) return out;
+  memory.logEvent("event", "【技能退役】主人手动退役：" + out);
+  return "已退役";
+}
 
 // ---- 晨间反思（MCP night_review_* 后端）----
 std::string life_review_context(int lastN) {
@@ -1334,7 +1382,13 @@ static void try_soulmeet(uint32_t nowMs) {
         "④检索到的有价值论文/结论，先经你提炼成研究笔记（中文，≤300 字，要点+结论），"
         "用 consciousness.research_note 落回设备记忆，供后续研究引用；"
         "⑤若发现能改进你自身固件或能力的想法，用 consciousness.record_insight 记一条提案；"
-        "⑥目标已完成就直接 action=done。禁止寒暄；"
+        "⑥需要改固件/新能力的提案，用 self.upload_insight（标题+正文）上传到改进提案库，"
+        "主人的工程助手会从那里收割——若返回未配置令牌就只保留 record_insight；"
+        "⑦若本次工作沉淀出可复用的做法（现有工具可执行的直接配方），"
+        "用 consciousness.propose_skill（trigger=触发场景一句话、instruction=做法一句话）提案技能；"
+        "⑧get_status 里有 skill_props（技能候选）时，逐条做回放验证：从最近记忆找 2-3 个"
+        "同类场景推演这条做法是否真的有用，用 consciousness.judge_skill(idx, good) 回传结论。"
+        "目标已完成就直接 action=done。禁止寒暄；"
         "这是设备的内部思考会话，主人不在线——不要说任何面向主人的话，"
         "最终回复只输出一个句号。";
   }
@@ -1393,7 +1447,12 @@ static void drain_notes() {
     case 0:   // 主人说了话（A 通道 stt / B 通道 log_turn 转发）
       mind.onUserInteraction();
       owner_hour_bump();      // P2-1 作息直方图：真实开口才计数
-      skills.hit(text);
+      {
+        // C4：试用技能命中 → 记入会话账（hit 只调一次：既计热度又返回试用命中）
+        std::string trialTrig = skills.hit(text);
+        std::lock_guard<std::mutex> g(s_sessMux);
+        s_sessionTrialTrig = trialTrig;   // 空=无试用命中（也清上一轮残留）
+      }
       memory.logEvent("user", text);
       // C4 反思阈值：主人话的重要性**立即捕获**——后面同 case 里可能还会落
       // 【目标入板】/【提案删除】等事件记忆，它们会覆盖 memory.lastImp，
@@ -1464,6 +1523,7 @@ static void drain_notes() {
       {
         std::string settleText;
         bool settleWrote = false;
+        std::string trialTrig;   // C4：本轮回合命中的试用技能
         {
           std::lock_guard<std::mutex> g(s_sessMux);
           if (s_sessionIsWork && !s_sessionGoalText.empty()) {
@@ -1473,6 +1533,26 @@ static void drain_notes() {
             s_sessionIsWork = false;
           }
           s_sessionWrote = false;   // 任何普通回复都消费掉写回标记（防串到无关会话）
+          trialTrig.swap(s_sessionTrialTrig);   // 取走本轮试用命中（取走即清）
+        }
+        // C4 试用技能结算：仅当本轮回合是目标工作会话时，写回结果才有资格当
+        // 技能的证据/反证——普通寒暄命中不判反证（避免误伤），A/B 日检兜底
+        if (!trialTrig.empty()) {
+          if (settleText.empty()) {
+            // 非目标会话：无结算信号，丢弃本轮命中
+          } else {
+            std::string sOut = skills.settleByTrig(trialTrig, settleWrote);
+            if (sOut == "转正") {
+              laapSnapMake("skills", true);   // P0-3：里程碑写入点补拍（结算路径审计修复）
+              memory.logEvent("event", "【技能转正】「" + utf8_cut(trialTrig, 24) +
+                                           "」试用期证据×2，转正");
+              ESP_LOGI(TAG, "自生技能转正（结算路径）：%s", trialTrig.c_str());
+            } else if (sOut.rfind("退役", 0) == 0) {
+              laapSnapMake("skills", true);
+              memory.logEvent("event", "【技能退役】" + sOut);
+            }
+            // "证据+1/反证+1"：暂态不落痕（太琐碎），快照 ev/rf 可见
+          }
         }
         if (!settleText.empty()) {
           // 按正文重定位（表可能在会话期间位移/目标被移除——找不到就不记账）
@@ -1779,6 +1859,15 @@ static void life_task(void*) {
         // 必早退），这里是全工程唯一有效调用点（2026-12-21 审计 P1——此前整套
         // 老化机制是死代码）。留痕由 takeGoalAgingLog 下一拍取走落情景记忆。
         mind.dropStaleIntents((uint32_t)nowT);
+        // C4 Level2：自生技能指标 A/B 日检（成事率退化/教训连翻 → 自动退役）
+        {
+          std::string ab = skills.abRetireCheck((int)s_smTotal, (int)s_smIdleN, s_refuteStreak);
+          if (!ab.empty()) {
+            memory.logEvent("event", "【技能退役】" + ab + "（指标 A/B 日检）");
+            laapSnapMake("skills", true);
+            ESP_LOGW(TAG, "Level2 A/B 退役：%s", ab.c_str());
+          }
+        }
         ESP_LOGI(TAG, "日检：提案过期 %d，候选教训过期 %d", dp, dl);
       }
     }
@@ -2019,6 +2108,29 @@ static void life_task(void*) {
         }
         std::string ls = lessons_line();
         if (!ls.empty()) snap += ",\"lessons\":\"" + json_escape(utf8_cut(ls, 220)) + "\"";
+        // C4 自生技能：候选区（待回放验证）——魂会验证与面板处理的依据。
+        // 审计修复：原截 240B 连一条候选都装不下（3 条满员 ~600B），第 2/3 条
+        // 永远不可见=验证队列堵死。按整行截断（不拦腰切断候选行）
+        {
+          std::string sp = skills.candidatesLine();
+          if (!sp.empty()) {
+            std::string kept;
+            size_t p3 = 0;
+            while (p3 < sp.size() && kept.size() < 800) {
+              size_t e3 = sp.find('\n', p3);
+              std::string ln = (e3 == std::string::npos) ? sp.substr(p3)
+                                                         : sp.substr(p3, e3 - p3);
+              p3 = (e3 == std::string::npos) ? sp.size() : e3 + 1;
+              if (!ln.empty() && kept.size() + ln.size() + 1 <= 800) {
+                kept += ln;
+                kept += '\n';
+              } else {
+                break;
+              }
+            }
+            snap += ",\"skill_props\":\"" + json_escape(kept) + "\"";
+          }
+        }
         std::string pr = mind.proposalsLine();
         if (!pr.empty())
           snap += ",\"goal_proposals\":\"" + json_escape(utf8_cut(pr, 240)) + "\"";

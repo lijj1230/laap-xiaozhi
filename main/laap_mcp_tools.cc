@@ -33,12 +33,140 @@
 #include "laap_util.h"     // research_note：sanitize_utf8
 
 #include <esp_log.h>
+#include <esp_http_client.h>
+#include <esp_crt_bundle.h>
+#include <nvs.h>
+#include <mbedtls/base64.h>
 #include <atomic>
+#include <mutex>
 
 #define TAG "laap_mcp"
 
 // mcp_server.h 的类型（McpServer/PropertyList/Property/ReturnValue）在全局命名空间，
 // 意识接口在 laap:: ——无需任何 using 指令
+
+// ---- C4 Level3：Gitee 改进提案上传 ----
+// POST https://gitee.com/api/v5/repos/{owner}/{repo}/contents/insights/{name}.md
+// body: {"access_token":..,"content":<base64>,"message":..,"branch":"master"}
+// token 存 NVS("laap","insTok")——面板 POST 写入，永不回显；24h≤3 条节流。
+// run_off_main=true（MCP worker 任务执行，同步 HTTPS 不许冻结音频上行）
+static std::mutex s_upMux;
+static uint32_t s_upDayTs = 0;
+static int s_upDayN = 0;
+static std::string s_upLastHash;   // 同内容去重（title+body 哈希前 8 hex）
+
+static uint32_t fnv1a(const std::string& s) {
+  uint32_t h = 2166136261u;
+  for (char c : s) { h ^= (uint8_t)c; h *= 16777619u; }
+  return h;
+}
+
+static std::string gitee_upload_insight(const std::string& titleRaw,
+                                        const std::string& bodyRaw) {
+  std::lock_guard<std::mutex> g(s_upMux);
+  // 令牌：NVS 读（配置入口=面板 POST /api/ins_token；无令牌=明确指引而非静默失败）
+  char tok[80] = {0};
+  size_t tokLen = sizeof(tok) - 1;
+  {
+    nvs_handle_t h;
+    if (nvs_open("laap", NVS_READONLY, &h) != ESP_OK)
+      return "未上传：令牌命名空间不可用。";
+    esp_err_t e = nvs_get_str(h, "insTok", tok, &tokLen);
+    nvs_close(h);
+    if (e != ESP_OK || tok[0] == '\0')
+      return "未上传：设备还没有配置 Gitee 令牌——请主人在灵台面板「改进提案」卡里粘贴令牌。"
+             "在配置之前，用 consciousness.record_insight 本地留痕即可。";
+  }
+  // 节流（3/日）+ 同内容去重
+  time_t now = time(nullptr);
+  uint32_t today = (now > 1700000000) ? (uint32_t)(now / 86400) : 0;
+  if (today != s_upDayTs) { s_upDayTs = today; s_upDayN = 0; }
+  if (today == 0) return "未上传：设备时钟未同步，稍后再试。";
+  if (s_upDayN >= 3)
+    return "未上传：今日上传额度已用完（3 条/日），明天再提。";
+  std::string title = laap::utf8_cut(laap::sanitize_utf8(titleRaw), 60);
+  std::string body = laap::utf8_cut(laap::sanitize_utf8(bodyRaw), 400);
+  if (title.size() < 6 || body.size() < 12)
+    return "未上传：标题和正文都要写成完整的句子（标题≥2字、正文≥4字）。";
+  std::string hash = std::to_string(fnv1a(title + "\x1F" + body));
+  if (hash == s_upLastHash)
+    return "未上传：与上一条内容相同，不要重复上传。";
+  // 组 markdown（+设备元信息，主人收割时知道来源）
+  char meta[96];
+  snprintf(meta, sizeof(meta), "\n\n---\n- 来源: 设备自主提案（世代 G%u）\n- 时间: %lu\n",
+           (unsigned)laap::mind.generation(), (unsigned long)now);
+  std::string md = "# " + title + "\n\n" + body + meta;
+  // base64（Gitee contents API 要求）
+  unsigned char b64[1400];
+  size_t b64Len = 0;
+  if (mbedtls_base64_encode(b64, sizeof(b64), &b64Len,
+                            (const unsigned char*)md.data(), md.size()) != 0)
+    return "未上传：内容编码失败。";
+  // 文件名：日期 + 内容哈希（冲突自动 -2 重试一次）
+  time_t nowT = time(nullptr);
+  struct tm tv;
+  gmtime_r(&nowT, &tv);
+  char fname[64];
+  uint32_t h32 = fnv1a(md);
+  snprintf(fname, sizeof(fname), "%04d%02d%02d-%04x.md",
+           tv.tm_year + 1900, tv.tm_mon + 1, tv.tm_mday, (unsigned)(h32 & 0xFFFF));
+  for (int attempt = 0; attempt < 2; attempt++) {
+  // 组 POST JSON（access_token/base64 无引号字符；message 审计修复：先截断原文
+  // 再转义——原版先 escape 后截断会砍在转义序列中间产出悬挂反斜杠=整个 POST
+  // JSON 非法，Gitee 恒 400 且同标题复现）
+  std::string path = std::string("insights/") + fname;
+  std::string post = std::string("{\"access_token\":\"") + tok +
+                     "\",\"content\":\"" + std::string((const char*)b64, b64Len) +
+                     "\",\"message\":\"insight from device: " +
+                     laap::json_escape(laap::utf8_cut(title, 30)) +
+                     "\",\"branch\":\"master\"}";
+    esp_http_client_config_t conf = {};
+    conf.url = ("https://gitee.com/api/v5/repos/lijj1230/laap-ota/contents/" + path).c_str();
+    conf.timeout_ms = 8000;
+    conf.buffer_size = 2048;
+    conf.buffer_size_tx = 3072;
+    conf.crt_bundle_attach = esp_crt_bundle_attach;
+    esp_http_client_handle_t hc = esp_http_client_init(&conf);
+    if (hc == nullptr) return "未上传：HTTP 客户端初始化失败（内存紧张）。";
+    esp_http_client_set_method(hc, HTTP_METHOD_POST);
+    esp_http_client_set_header(hc, "Content-Type", "application/json;charset=UTF-8");
+    char resp[512] = {0};
+    std::string result;
+    if (esp_http_client_open(hc, (int)post.size()) == ESP_OK) {
+      esp_http_client_write(hc, post.data(), (int)post.size());
+      esp_http_client_fetch_headers(hc);
+      int n = esp_http_client_read(hc, resp, sizeof(resp) - 1);
+      int status = esp_http_client_get_status_code(hc);
+      resp[n > 0 ? n : 0] = 0;
+      if (status == 201) {
+        s_upDayN++;
+        s_upLastHash = hash;
+        result = "已上传：" + path + "（主人的工程助手收割后可能出固件补丁）";
+      } else if (status == 409 || strstr(resp, "already exists") != nullptr) {
+        // 文件同名冲突：换后缀重试一次
+        if (attempt == 0) {
+          snprintf(fname, sizeof(fname), "%04d%02d%02d-%04x-2.md",
+                   tv.tm_year + 1900, tv.tm_mon + 1, tv.tm_mday, (unsigned)(h32 & 0xFFFF));
+          esp_http_client_close(hc);
+          esp_http_client_cleanup(hc);
+          continue;
+        }
+        result = "未上传：文件名冲突且重试失败。";
+      } else if (status == 401) {
+        result = "未上传：Gitee 令牌无效或过期——请主人在面板更新令牌。";
+      } else {
+        ESP_LOGW(TAG, "insight 上传失败 status=%d resp=%.160s", status, resp);
+        result = "未上传：Gitee 拒绝（HTTP " + std::to_string(status) + "），稍后再试。";
+      }
+    } else {
+      result = "未上传：网络连接失败（设备暂时离线或 Gitee 不可达）。";
+    }
+    esp_http_client_close(hc);
+    esp_http_client_cleanup(hc);
+    return result;
+  }
+  return "未上传：重试耗尽。";
+}
 
 void laap_register_consciousness_tools() {
     auto& mcp = McpServer::GetInstance();
@@ -55,7 +183,9 @@ void laap_register_consciousness_tools() {
                 "tick (heartbeat epoch/duty cycle), lessons (candidate/confirmed lessons), "
                 "goal_proposals (cloud-proposed goals awaiting owner confirmation), "
                 "soul_council (the three-voice inner vote), owner_rhythm (owner's usual "
-                "speaking hours) and organism (self-replication sandbox generation). IMPORTANT: if the field "
+                "speaking hours), skill_props (its own SELF-PROPOSED skill candidates "
+                "awaiting replay-verdict — verify them with consciousness.judge_skill) "
+                "and organism (self-replication sandbox generation). IMPORTANT: if the field "
                 "pending_say is present, the device's own inner voice just woke you with the "
                 "wake word and nobody is speaking — follow pending_say and reply accordingly "
                 "(first person, as the life itself), then it will be cleared; if pending_say "
@@ -204,6 +334,65 @@ void laap_register_consciousness_tools() {
                     return ok ? std::string("已记入进化提案，PC 侧会来收割。不要重复提交。")
                               : std::string("未受理：太短（至少 8 字节），写成一句可执行的改进想法。");
                 });
+
+    // ---- C4 Level1：自生技能（提案→回放验证→试用结算）----
+    mcp.AddTool("consciousness.propose_skill",
+                "Propose a SELF-GENERATED SKILL from what worked during goal work: a "
+                "reusable 'when X, do Y' recipe that uses only the tools you already have. "
+                "trigger: the situation/phrase that should invoke it (one sentence, 2-10 "
+                "chars); instruction: the exact recipe (<=30 chars); why: one-line evidence "
+                "from this session. The proposal goes to a candidate queue and gets "
+                "REPLAY-VERIFIED in a later session before trial. Do not propose meta-actions "
+                "(proposing more proposals), duplicates, or one-off steps.",
+                PropertyList({Property("trigger", kPropertyTypeString).SetMaxLength(30),
+                              Property("instruction", kPropertyTypeString).SetMaxLength(60),
+                              Property("why", kPropertyTypeString).SetMaxLength(80)}),
+                [](const PropertyList& properties) -> ReturnValue {
+                    std::string out = laap::life_propose_skill(
+                        properties["trigger"].value<std::string>(),
+                        properties["instruction"].value<std::string>(),
+                        properties["why"].value<std::string>());
+                    ESP_LOGI(TAG, "MCP propose_skill ← 云端：%s", out.c_str());
+                    return out;
+                });
+
+    mcp.AddTool("consciousness.judge_skill",
+                "Submit the REPLAY-VERDICT for a skill candidate (from get_status's "
+                "skill_props). You replayed it against recent memories in this session: "
+                "idx = the candidate number shown in skill_props; good = true only if at "
+                "least 2/3 replayed scenarios would genuinely benefit from the recipe; "
+                "otherwise false. One verdict per candidate — do not re-judge.",
+                PropertyList({Property("idx", kPropertyTypeInteger, 0, 1, 3),
+                              Property("good", kPropertyTypeBoolean, false)}),
+                [](const PropertyList& properties) -> ReturnValue {
+                    std::string out = laap::life_judge_skill(
+                        properties["idx"].value<int>(),
+                        properties["good"].value<bool>());
+                    ESP_LOGI(TAG, "MCP judge_skill(idx=%d) ← 云端：%s",
+                             properties["idx"].value<int>(), out.c_str());
+                    return out;
+                });
+
+    // ---- C4 Level3：改进提案直传 Gitee（设备→insights/ 目录，主人的工程助手收割）----
+    // 重工具：同步 HTTPS POST（~2-5s）会冻结主任务音频上行——与 web_search 同模式
+    // 放 MCP worker 任务（2026-12-21 审计 P1 教训）
+    auto* up_tool = mcp.AddTool(
+        "self.upload_insight",
+        "Upload a firmware/capability improvement proposal to the owner's Gitee proposal "
+        "library (insights/ folder of the laap-ota repo). The owner harvests it irregularly "
+        "and may turn it into a firmware patch. title: one-line summary (<=30 chars); "
+        "body: the proposal itself (<=400 chars) — what to change, why, expected effect. "
+        "Use ONLY for actionable engineering ideas discovered during goal work; never for "
+        "chat content or duplicate ideas already recorded via record_insight without new "
+        "detail. Max 3 uploads per day. Returns the saved file path, or a clear reason "
+        "(token not configured / daily limit / network failure).",
+        PropertyList({Property("title", kPropertyTypeString).SetMaxLength(30),
+                      Property("body", kPropertyTypeString).SetMaxLength(400)}),
+        [](const PropertyList& properties) -> ReturnValue {
+            return gitee_upload_insight(properties["title"].value<std::string>(),
+                                        properties["body"].value<std::string>());
+        });
+    if (up_tool != nullptr) up_tool->set_run_off_main(true);
 
     mcp.AddTool("consciousness.apply_rules",
                 "Add or update the life's behavior rules (MERGE semantics — existing rules are "
