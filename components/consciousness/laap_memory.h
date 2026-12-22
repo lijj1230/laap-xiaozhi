@@ -42,13 +42,21 @@ public:
   // "12. {json}"（绝对行号）。maxBytes=内部堆输出上限，超出时丢最旧行
   // （面板/晨间整理可能一次要 300 行；不设上限时 std::string 增长需要连续
   //   大块内部内存——长会话后最大块仅 ~28KB，分配失败在 -fno-exceptions 下=abort）
-  std::string episodicNumberedTail(int n, size_t maxBytes = 12000);
+  // includeTombstones=true 供星图通道：墓碑行也输出（行号=0，前端画虚影）；
+  // 默认 false 供晨间整理素材：墓碑除名（行号=有效行，云端不可见已删除的记忆）
+  std::string episodicNumberedTail(int n, size_t maxBytes = 12000,
+                                   bool includeTombstones = false);
   void applyTidyOps(const std::string& opsJson);         // [{"n":行号,"op":"del"}] ≤12 条
   float noveltyOf(const std::string& text);              // 新颖度 0..1（-1=无法评估；关键词基线）
   void onRestored();                                     // 快照恢复后对齐 RAM 计数
   void reloadWork();                                     // 从盘上末段重建工作环
 
   uint32_t count() const;
+
+  // 最近一条情景记忆的写时重要性（1..5，logGoalEvent 更新）。
+  // 消费方：laap_life 的"未反思重要性累积"（C4 反思阈值触发）。
+  // atomic：写=logGoalEvent（心跳/协议任务都可能），读=心跳。int 足够。
+  std::atomic<int> lastImp{2};
 
 private:
   static const int WORK_MAX = 40;
@@ -58,9 +66,10 @@ private:
   // 跨任务串行：心跳写（记账/整理）与协议任务、httpd 任务读（召回/面板）并发。
   // 递归锁：recallSmart→relationsFor、logEvent→appendEpisodic→rewrite 等内部再入
   mutable std::recursive_mutex mux_;
-  // imp=重要性 1..5（P1-2）；goal=目标标签（仅目标工作事件，≤24B）
+  // imp=重要性 1..5（P1-2）；grade='M'ajor 永久保护 /'N' 常规 /'X' 噪音（加速淘汰、
+  // 不召回）；goal=目标标签（仅目标工作事件，≤24B）
   void appendEpisodic(const char* role, const std::string& rawText,
-                      uint8_t imp = 2, const std::string& goal = "");
+                      uint8_t imp = 2, const std::string& goal = "", char grade = 'N');
   void rewriteEpisodicByScore();
   std::atomic<bool> rewriteSuspend_{false};   // true=晨间整理窗口，挂起淘汰重写
 };

@@ -28,6 +28,8 @@ static std::mutex s_cfg_mtx;
 // 载入后夹取合法域（防 NVS 残留/手改越界）
 static void clamp_cfg(Config& c) {
   if (c.expressCdMin > 240) c.expressCdMin = 240;
+  if (c.expressDayMax > 20) c.expressDayMax = 20;
+  if (c.soulmeetDayMax > 20) c.soulmeetDayMax = 20;
   if (c.idleSilenceMin > 1440) c.idleSilenceMin = 1440;
   if (c.idleEveryMin > 1440) c.idleEveryMin = 1440;
   if (c.quietStart < 0 || c.quietStart > 23) c.quietStart = 23;
@@ -41,6 +43,10 @@ bool cfg_set_field(const char* key, long v) {
   std::lock_guard<std::mutex> lk(s_cfg_mtx);
   if (strcmp(key, "express_cd_min") == 0) {
     cfg.expressCdMin = (uint32_t)(v < 0 ? 0 : v > 240 ? 240 : v);
+  } else if (strcmp(key, "express_day_max") == 0) {
+    cfg.expressDayMax = (uint32_t)(v < 0 ? 0 : v > 20 ? 20 : v);
+  } else if (strcmp(key, "soulmeet_day_max") == 0) {
+    cfg.soulmeetDayMax = (uint32_t)(v < 0 ? 0 : v > 20 ? 20 : v);
   } else if (strcmp(key, "idle_silence_min") == 0) {
     cfg.idleSilenceMin = (uint32_t)(v < 0 ? 0 : v > 1440 ? 1440 : v);
   } else if (strcmp(key, "idle_every_min") == 0) {
@@ -64,6 +70,8 @@ bool Config::load() {
   uint32_t u = 0;
   int32_t i = 0;
   if (nvs_get_u32(h, "exprCd", &u) == ESP_OK) expressCdMin = u;
+  if (nvs_get_u32(h, "expDay", &u) == ESP_OK) expressDayMax = u;
+  if (nvs_get_u32(h, "smDay", &u) == ESP_OK) soulmeetDayMax = u;
   if (nvs_get_u32(h, "idleSil", &u) == ESP_OK) idleSilenceMin = u;
   if (nvs_get_u32(h, "idleEvr", &u) == ESP_OK) idleEveryMin = u;
   if (nvs_get_i32(h, "quietSt", &i) == ESP_OK) quietStart = (int)i;
@@ -81,6 +89,8 @@ bool Config::save() {
     return false;
   }
   nvs_set_u32(h, "exprCd", expressCdMin);
+  nvs_set_u32(h, "expDay", expressDayMax);
+  nvs_set_u32(h, "smDay", soulmeetDayMax);
   nvs_set_u32(h, "idleSil", idleSilenceMin);
   nvs_set_u32(h, "idleEvr", idleEveryMin);
   nvs_set_i32(h, "quietSt", (int32_t)quietStart);

@@ -180,6 +180,20 @@ void Cognition::tick(float dtMin) {
       fabsf(n_.social - savedN_.social) > 0.05f || fabsf(n_.security - savedN_.security) > 0.05f ||
       fabsf(n_.expression - savedN_.expression) > 0.05f || fabsf(pleasure_ - savedPl_) > 0.05f)
     evoDirty_ = true;
+
+  // C5 心境 EMA：时间常数 ~4 小时（k=dtMin/240），瞬时情绪向 7 维直方图沉降。
+  // 心跳 10s 一拍 → 每拍 k≈0.0007，半衰期约 2.8 小时——"近几小时整体偏什么"。
+  {
+    float k = dtMin / 240.0f;
+    if (k > 0.5f) k = 0.5f;   // 长阻塞后单拍猛补会瞬间翻转，钳半
+    int mi = (int)mood();
+    for (int i = 0; i < 7; i++) moodEma_[i] *= (1.0f - k);
+    moodEma_[mi] += k;
+    float sum = 0;
+    for (int i = 0; i < 7; i++) sum += moodEma_[i];
+    if (sum > 0.0001f)
+      for (int i = 0; i < 7; i++) moodEma_[i] /= sum;   // 归一防漂移
+  }
 }
 
 void Cognition::onUserInteraction() {
@@ -899,6 +913,46 @@ const char* Cognition::moodCn() const {
   }
 }
 
+// ---- C5 心境层（24h 尺度色彩）----
+std::string Cognition::moodBgLine() const {
+  static const char* kCn[7] = {"平静", "开心", "好奇", "兴奋", "孤独", "不安", "疲惫"};
+  int top = 0, second = -1;
+  for (int i = 1; i < 7; i++)
+    if (moodEma_[i] > moodEma_[top]) top = i;
+  for (int i = 0; i < 7; i++)
+    if (i != top && (second < 0 || moodEma_[i] > moodEma_[second])) second = i;
+  int pct = (int)(moodEma_[top] * 100 + 0.5f);
+  if (pct < 20) return "";   // 分布太散（接近均匀）：尚无稳定心境，不输出
+  std::string out = std::string("近几小时整体") + kCn[top];
+  if (second >= 0 && moodEma_[second] > 0.18f)
+    out += std::string("，略带") + kCn[second];
+  char b[96];
+  snprintf(b, sizeof(b), "（%s%d%%", kCn[top], pct);
+  out += b;
+  if (second >= 0)
+    snprintf(b, sizeof(b), " %s%d%%）", kCn[second], (int)(moodEma_[second] * 100 + 0.5f));
+  else
+    snprintf(b, sizeof(b), "）");
+  out += b;
+  return out;
+}
+
+// ---- C5 念头气泡：心里掠过但没说出口的事（面板只读，零语音）----
+std::string Cognition::thoughtBubblesJson() const {
+  std::lock_guard<std::recursive_mutex> g(intentsMux_);
+  if (wsLooseN_ <= 0) return "";
+  // 旧的先出（ring 按时间序）：拼成 JSON 数组，文本已过 sanitize（submit 时）
+  std::string out = "[";
+  for (int i = 0; i < wsLooseN_; i++) {
+    if (i) out += ",";
+    out += "\"";
+    out += json_escape(utf8_cut(wsLoose_[i].text, 60));
+    out += "\"";
+  }
+  out += "]";
+  return out;
+}
+
 const char* Cognition::goalCn() const {
   float w[5] = { n_.energy, n_.curiosity * (0.6f + openness_), n_.social * (0.6f + sociability_),
                  n_.security * (0.6f + sensitivity_), n_.expression };
@@ -996,6 +1050,24 @@ void Cognition::competeWorkspace() {
     // 只有预期落空候选保留旧的 C1→C3 抑制语义（学沉默）；其它候选静默丢弃，
     // 否则"主人在说话"这类常驻候选会把表达增益长期压低
     if (w.kind == "exp-miss") onNegativeFeedback("bc-denied");
+    // C5 念头气泡：显著但未赢得广播的候选留个痕（"心里掠过的念头"，面板可见）。
+    // exp-miss 是抑制信号不是念头；低显著（<0.35）的琐碎候选不留。同文 2h 去重。
+    if (w.sal >= 0.35f && w.kind != "exp-miss") {
+      uint32_t nowMs = laap_millis();
+      bool dup = false;
+      for (int i = 0; i < wsLooseN_; i++)
+        if (wsLoose_[i].text == w.text && nowMs - wsLoose_[i].ts < 7200000UL) { dup = true; break; }
+      if (!dup) {
+        if (wsLooseN_ < WS_LOOSE) {
+          wsLoose_[wsLooseN_++] = {w.text, nowMs};
+        } else {
+          int oldest = 0;
+          for (int i = 1; i < WS_LOOSE; i++)
+            if (wsLoose_[i].ts < wsLoose_[oldest].ts) oldest = i;
+          wsLoose_[oldest] = {w.text, nowMs};
+        }
+      }
+    }
     ESP_LOGI("laap_bc", "ws %s %.2f<%.2f 未赢得", w.kind.c_str(), w.sal, th);
     return;
   }

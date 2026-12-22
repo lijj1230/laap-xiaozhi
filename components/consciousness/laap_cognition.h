@@ -158,6 +158,16 @@ public:
   const char* goalCn() const;
   const char* moodKey() const;
   const char* moodCn() const;
+  // ---- C5 心境层（Mood→MoodBg，InkSpirit 三层情绪借鉴）----
+  // 情绪（mood）是此刻瞬时值；心境（moodBg）是 7 维情绪的 EMA（时间常数
+  // ~4 小时），描述"近几小时整体是什么色彩"。只在心跳任务写（tick），
+  // 读经快照组装（同任务）与 MCP 侧（加锁）。重启不持久：EMA 几拍即收敛。
+  std::string moodBgLine() const;   // "近几小时整体平静，略带好奇（平静55% 好奇25%）"
+
+  // ---- C5 念头气泡（Open-LLM-VTuber "thoughts visible but not spoken"）----
+  // 工作空间竞争中显著（sal≥0.35）但未赢得广播的候选留入 3 格气泡环——
+  // "心里掠过但没说出口的念头"，只在面板可见，零语音打扰。
+  std::string thoughtBubblesJson() const;   // ["念头1","念头2"]（json 已转义）
 
   std::string worldJson() const;
   std::string traitsLine() const;
@@ -221,6 +231,15 @@ private:
   uint32_t wsSwitchMs_[WS_RING] = {0};
   uint8_t wsSwitchHead_ = 0;
   uint32_t wsSwitchTotal_ = 0;
+
+  // C5 心境 EMA（7 维与 Mood 枚举对齐：Calm Happy Curious Excited Lonely Anxious Tired）
+  float moodEma_[7] = {1/7.f, 1/7.f, 1/7.f, 1/7.f, 1/7.f, 1/7.f, 1/7.f};
+
+  // C5 念头气泡环（intentsMux_ 保护；写入只在 competeWorkspace=心跳单写者）
+  struct WsLoose { std::string text; uint32_t ts = 0; };
+  static const int WS_LOOSE = 3;
+  WsLoose wsLoose_[WS_LOOSE];
+  int wsLooseN_ = 0;
 
   // P0-3 效价 / P2-1 预期先验
   float valence_ = 0.55f;

@@ -143,6 +143,9 @@ summary:hover{color:var(--fg)}
 <section class="card"><h2><span class="h-en">Drives</span>需求</h2><div id="needs"></div></section>
 <section class="card"><h2><span class="h-en">Self Model</span>自我模型</h2><div id="self"></div></section>
 <section class="card"><h2><span class="h-en">Wellbeing</span>福利五维</h2><div id="welfare"></div></section>
+<section class="card wide"><h2><span class="h-en">Inner Voice</span>心语 · 预算与念头</h2>
+ <div id="inner"></div>
+ <div class="hint" style="margin-top:8px">反打扰预算：每天主动开口/魂会/提前整理各有限额，用完自动安静；行动日志记录每个自主决策与原因（为什么说了、为什么没说）。念头气泡=心里掠过但没说出口的事。</div></section>
 <section class="card"><h2><span class="h-en">System</span>系统内存</h2><div id="heap"></div></section>
 <section class="card"><h2><span class="h-en">Tempo</span>节律与内务</h2><div id="rhythm"></div></section>
 <section class="card"><h2><span class="h-en">Tuning</span>节奏配置（NVS · 与语音调参同源）</h2>
@@ -265,6 +268,19 @@ function renderStatus(s){
   ?'<div class="props">待确认提案 · '+esc(s.goal_proposals)+'</div>'
   :'<div class="props dim">（没有待确认的提案）</div>';
 }
+function renderInner(s){
+ let h='';
+ if(s.mood_bg)h+=row('心境',s.mood_bg,true);
+ if(s.budget)h+=row('预算',s.budget,true);
+ if(s.thoughts&&s.thoughts.length){let ts='';
+  for(const t of s.thoughts)ts+=(ts?'<br>':'')+'· '+esc(t);
+  h+='<div class="row blk"><span class="k">念头气泡</span><span class="v">'+ts+'</span></div>'}
+ if(s.act_log&&s.act_log.length){let ls='';
+  for(const a of s.act_log)ls+=(ls?'<br>':'')+'<span style="color:'+(a.ok?'var(--sage)':'#8f8c84')+'">'+(a.ok?'✓':'✕')+'</span> 【'+esc(a.c)+'】'+esc(a.r);
+  h+='<div class="row blk"><span class="k">行动日志</span><span class="v">'+ls+'</span></div>'}
+ if(!h)h='<div class="hint">（暂无；自主行动发生后这里记录每个决策与原因）</div>';
+ $('inner').innerHTML=h;
+}
 function renderHeap(s){
  const fi=s.heap_int_kb,lg=s.heap_int_largest_kb,mn=s.heap_int_min_kb,ps=s.psram_free_kb,tot=s.free_heap_kb;
  let h='';
@@ -276,13 +292,13 @@ function renderHeap(s){
  h+=row('碎片度（最大块/空闲）',fi?Math.round(lg/fi*100)+'%':'—');
  $('heap').innerHTML=h;
 }
-async function poll(){try{const s=JSON.parse(await j('/api/status'));renderStatus(s);renderHeap(s)}catch(e){$('lamp').style.background='#565349'}}
+async function poll(){try{const s=JSON.parse(await j('/api/status'));renderStatus(s);renderInner(s);renderHeap(s)}catch(e){$('lamp').style.background='#565349'}}
 async function loadCfg(){try{const c=JSON.parse(await j('/api/config'));let h='';
- for(const[k,lab]of[['express_cd_min','表达冷却（分）'],['idle_silence_min','内省静默（分）'],['idle_every_min','内省间隔（分）'],['quiet_start','静音窗起（时）'],['quiet_end','静音窗止（时）'],['screen_off_min','息屏（分）']])
+ for(const[k,lab]of[['express_cd_min','表达冷却（分）'],['express_day_max','每日主动搭话上限'],['soulmeet_day_max','每日魂会上限'],['idle_silence_min','内省静默（分）'],['idle_every_min','内省间隔（分）'],['quiet_start','静音窗起（时）'],['quiet_end','静音窗止（时）'],['screen_off_min','息屏（分）']])
   h+='<label>'+lab+'<input id="c_'+k+'" type="number" value="'+c[k]+'"></label>';
  $('cfg').innerHTML=h}catch(e){}}
 async function saveCfg(){const fd=new URLSearchParams();
- for(const k of['express_cd_min','idle_silence_min','idle_every_min','quiet_start','quiet_end','screen_off_min'])fd.append(k,$('c_'+k).value);
+ for(const k of['express_cd_min','express_day_max','soulmeet_day_max','idle_silence_min','idle_every_min','quiet_start','quiet_end','screen_off_min'])fd.append(k,$('c_'+k).value);
  try{const r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:fd});
  if(!r.ok)throw 0;$('cfgmsg').textContent='已保存'}catch(e){$('cfgmsg').textContent='保存失败（网络）'}
  setTimeout(()=>$('cfgmsg').textContent='',2000);poll()}
@@ -314,8 +330,8 @@ function buildNet(raw){
  for(const line of raw.split('\n')){
   const m=line.match(/^(\d+)\.\s*(\{.*)$/);if(!m)continue;
   let o=null;try{o=JSON.parse(m[2])}catch(e){}
-  const n=o?{no:+m[1],x:o.x||'（无正文）',r:o.r||'',m:o.m||'',i:o.i||1,g:o.g||'',t:o.t||0}
-           :{no:+m[1],x:m[2],r:'',m:'',i:1,g:'',t:0};
+  const n=o?{no:+m[1],x:o.x||'（无正文）',r:o.r||'',m:o.m||'',i:o.i||1,g:o.g||'',t:o.t||0,grd:o.gr||'',x1:o.x1||0}
+           :{no:+m[1],x:m[2],r:'',m:'',i:1,g:'',t:0,grd:'',x1:0};
   n.gr=gramsOf(n.x);ns.push(n);
  }
  const N=ns.length;
@@ -327,7 +343,9 @@ function buildNet(raw){
  // Set.add 恒返回 Set（truthy）——去重必须用 has/add 两步，否则平行边重复入表
  for(const g in byG){const a=byG[g];for(let i=0;i<a.length-1;i++){const k=a[i]+'-'+a[i+1];if(!seen.has(k)){seen.add(k);links.push([a[i],a[i+1],1])}}}
  const cand=[];
- for(let a=0;a<N;a++)for(let b=a+1;b<N;b++){const s=(covG(ns[a].gr,ns[b].gr)+covG(ns[b].gr,ns[a].gr))/2;if(s>=.3)cand.push([a,b,s])}
+ for(let a=0;a<N;a++)for(let b=a+1;b<N;b++){
+  if(ns[a].x1||ns[b].x1)continue;   // 墓碑不再产生新的相似连线（目标链仍保留叙事）
+  const s=(covG(ns[a].gr,ns[b].gr)+covG(ns[b].gr,ns[a].gr))/2;if(s>=.3)cand.push([a,b,s])}
  cand.sort((p,q)=>q[2]-p[2]);
  for(const e of cand){if(links.length>=220)break;const k=e[0]+'-'+e[1];if(!seen.has(k)){seen.add(k);links.push(e)}}
  for(const e of links){ns[e[0]].deg++;ns[e[1]].deg++}
@@ -381,7 +399,15 @@ function draw(){
  const nb=NET.sel>=0?nbSet():null;
  for(const k of order){const n=NET.nodes[k];
   const dim=NET.sel>=0?(k===NET.sel||nb.has(k)?1:.13):n.al;
-  const r=(2+n.i*.55+n.deg*.4)*n.pd;
+  let r=(2+n.i*.55+n.deg*.4)*n.pd;
+  if(n.x1){   // 墓碑：已失效的记忆画成暗虚影（成长史可回放，点选可见原文与失效标注）
+   r*=.7;ctx.globalAlpha=dim*.22;ctx.fillStyle=ROLEC[n.r]||'#9a978e';
+   ctx.beginPath();ctx.arc(n.px,n.py,r,0,6.2832);ctx.fill();
+   ctx.globalAlpha=dim*.55;ctx.setLineDash([3,3]);ctx.strokeStyle='#8f8c84';
+   ctx.beginPath();ctx.arc(n.px,n.py,r+2,0,6.2832);ctx.stroke();ctx.setLineDash([]);
+   if(k===NET.sel){ctx.globalAlpha=1;ctx.strokeStyle='#e6e3db';ctx.setLineDash([3,3]);ctx.beginPath();ctx.arc(n.px,n.py,r+4.5,0,6.2832);ctx.stroke();ctx.setLineDash([])}
+   ctx.globalAlpha=1;continue;
+  }
   ctx.globalAlpha=dim;ctx.fillStyle=ROLEC[n.r]||'#9a978e';
   ctx.beginPath();ctx.arc(n.px,n.py,r,0,6.2832);ctx.fill();
   if(k===NET.sel){ctx.globalAlpha=1;ctx.strokeStyle='#e6e3db';ctx.beginPath();ctx.arc(n.px,n.py,r+4.5,0,6.2832);ctx.stroke()}
@@ -395,8 +421,10 @@ function showSel(){
  const g=$('gsel');
  if(NET.sel<0){g.style.display='none';return}
  const n=NET.nodes[NET.sel];
- g.innerHTML='<b style="color:var(--mist)">#'+n.no+'</b> · '+(n.r==='user'?'主人':n.r==='aris'?'我':'事件')
+ g.innerHTML='<b style="color:var(--mist)">'+(n.no>0?'#'+n.no:'墓碑')+'</b> · '+(n.r==='user'?'主人':n.r==='aris'?'我':'事件')
   +(n.t?' · '+agoStr(n.t):' · 时间未知')+(n.m?' · 情绪 '+esc(n.m):'')+(n.g?' · 目标 '+esc(n.g):'')
+  +(n.grd==='M'?' · <span style="color:var(--gold)">受保护</span>':'')+(n.grd==='X'?' · 噪音档':'')
+  +(n.x1?' · <span style="color:#8f8c84">已失效（墓碑，不再参与召回）</span>':'')
   +'<br>'+esc(n.x);
  g.style.display='block';
 }
@@ -484,11 +512,13 @@ static bool url_get(httpd_req_t* req, const char* key, char* out, size_t n) {
 }
 
 static std::string cfg_json() {
-  char buf[256];
+  char buf[320];
   snprintf(buf, sizeof(buf),
-           "{\"express_cd_min\":%u,\"idle_silence_min\":%u,\"idle_every_min\":%u,"
+           "{\"express_cd_min\":%u,\"express_day_max\":%u,\"soulmeet_day_max\":%u,"
+           "\"idle_silence_min\":%u,\"idle_every_min\":%u,"
            "\"quiet_start\":%d,\"quiet_end\":%d,\"screen_off_min\":%u}",
-           (unsigned)laap::cfg.expressCdMin, (unsigned)laap::cfg.idleSilenceMin,
+           (unsigned)laap::cfg.expressCdMin, (unsigned)laap::cfg.expressDayMax,
+           (unsigned)laap::cfg.soulmeetDayMax, (unsigned)laap::cfg.idleSilenceMin,
            (unsigned)laap::cfg.idleEveryMin, laap::cfg.quietStart, laap::cfg.quietEnd,
            (unsigned)laap::cfg.screenOffMin);
   return std::string(buf);
@@ -550,7 +580,7 @@ static esp_err_t h_chat(httpd_req_t* req) {
       n = atoi(v) > 0 ? atoi(v) : 80;
   }
   if (n > 300) n = 300;
-  return send_json(req, json_str_field(laap::memory.episodicNumberedTail(n)));
+  return send_json(req, json_str_field(laap::memory.episodicNumberedTail(n, 12000, true)));
 }
 
 static esp_err_t h_memory(httpd_req_t* req) {
@@ -598,7 +628,8 @@ static esp_err_t h_prompt(httpd_req_t* req) {
 static esp_err_t h_cfg_get(httpd_req_t* req) { return send_json(req, cfg_json()); }
 
 static esp_err_t h_cfg_post(httpd_req_t* req) {
-  static const char* keys[] = {"express_cd_min",  "idle_silence_min", "idle_every_min",
+  static const char* keys[] = {"express_cd_min", "express_day_max", "soulmeet_day_max",
+                               "idle_silence_min", "idle_every_min",
                                "quiet_start",      "quiet_end",        "screen_off_min"};
   // 请求体只能读一次：先整读进缓冲，再逐个键解析（逐键 recv=第 2 键起拿到空 body，实测踩坑）
   // 单次 recv 可能只返回部分 body（慢客户端/分片）：循环读满 content_len

@@ -112,6 +112,43 @@ static std::string parse_mood(const std::string& l) {
   return l.substr(vs, ve - vs);
 }
 
+// ---- C4 记忆分级（Generative Agents importance + InkSpirit 事件分级借鉴）----
+// 'M'ajor=永久保护（淘汰加分）/ 'N'=常规（默认，旧行无字段）/ 'X'=噪音（不召回、
+// 淘汰降权）。写时由 logGoalEvent 按角色+重要性派生，整理可经 tidyOps op:grade 改。
+static char parse_gr(const std::string& l) {
+  size_t gp = l.find("\"gr\":\"");
+  if (gp == std::string::npos) return 'N';
+  char c = l[gp + 6];
+  return (c == 'M' || c == 'X') ? c : 'N';
+}
+
+// ---- C4 tombstone（Graphiti "不删除只标失效"借鉴）----
+// 整理删除不再物理抹行，改插 "x1":<失效时刻>。x1 行=已失效：不进召回、不进
+// 整理素材（行号口径除名）、不进工作环，但物理保留（成长史可考）——淘汰重写
+// 时 score×0.4 加速自然遗忘，最终仍会被淘汰机制收走（墓碑不是永生）。
+static long parse_x1(const std::string& l) {
+  size_t xp = l.find("\"x1\":");
+  if (xp == std::string::npos) return 0;
+  return strtol(l.c_str() + xp + 5, nullptr, 10);
+}
+
+// 有效行 = 非空（首尾空白/CR 已裁）且非 tombstone。行号口径的唯一定义——
+// episodicNumberedTail / applyTidyOps / moodApply / onRestored 四处必须一致
+static bool line_effective(std::string& l) {
+  while (!l.empty() && (l.front() == ' ' || l.front() == '\r')) l.erase(l.begin());
+  while (!l.empty() && (l.back() == ' ' || l.back() == '\r')) l.pop_back();
+  return !l.empty() && parse_x1(l) == 0;
+}
+
+// 在行首 {"t":… 后插入 "x1":<ts>,（tombstone 标记；行不变长则返回原行）
+static std::string tombstone_line(const std::string& l, uint32_t ts) {
+  size_t tp = l.find("\"t\":");
+  if (tp == std::string::npos) return l;
+  size_t comma = l.find(',', tp);
+  if (comma == std::string::npos) return l;
+  return l.substr(0, comma + 1) + "\"x1\":" + std::to_string(ts) + "," + l.substr(comma + 1);
+}
+
 static std::string extract_x(const std::string& line) {
   size_t xp = line.find("\"x\":\"");
   if (xp == std::string::npos) return "";
@@ -191,7 +228,7 @@ bool MemorySystem::begin() {
 // 调用方持锁（logEvent）。单条落盘上限 400B：一条超长语音识别文本曾能把整文件
 // 推进入不必要的大文件区间——记忆要的是要点，不是逐字稿。
 void MemorySystem::appendEpisodic(const char* role, const std::string& rawText,
-                                  uint8_t imp, const std::string& goal) {
+                                  uint8_t imp, const std::string& goal, char grade) {
   // 残尾检查：上次断电的无换行半行会让本条拼接成损坏行
   // （fs_last_char 只读末 1 字节——原全文件读每条消息 70KB+，心跳任务高频路径）
   {
@@ -201,11 +238,14 @@ void MemorySystem::appendEpisodic(const char* role, const std::string& rawText,
   std::string text = sanitize_utf8(utf8_cut(rawText, 400));
   if (imp < 1) imp = 1;
   if (imp > 5) imp = 5;
+  if (grade != 'M' && grade != 'X') grade = 'N';
   time_t now = time(nullptr);
   uint32_t t = (now > 1700000000) ? (uint32_t)now : 0;
   std::string rec = std::string("{\"t\":") + std::to_string(t) + ",\"r\":\"" + role +
                     "\",\"w\":1.0,\"m\":\"" + mind.moodKey() + "\",\"i\":" +
                     std::to_string((unsigned)imp) + ",";
+  if (grade != 'N')
+    rec += std::string("\"gr\":\"") + grade + "\",";
   if (!goal.empty()) {
     std::string g = sanitize_utf8(utf8_cut(goal, 24));
     rec += "\"g\":\"" + json_escape(g) + "\",";
@@ -238,9 +278,17 @@ void MemorySystem::rewriteEpisodicByScore() {
     size_t off = pos, len = eol - pos;
     pos = eol + 1;
     if (len == 0) continue;
+    std::string l(all + off, len);
     float w, fr;
-    parse_wt(std::string(all + off, len), w, fr);
-    recs.push_back({off, len, w * 0.7f + fr * 0.3f, false});
+    parse_wt(l, w, fr);
+    float score = w * 0.7f + fr * 0.3f;
+    // C4 分级保留：major 永久保护（加分）；噪音加速让位。
+    // tombstone 行 ×0.4：已失效的记忆尽快被淘汰机制收走（墓碑不是永生）
+    char gr = parse_gr(l);
+    if (gr == 'M') score += 0.8f;
+    else if (gr == 'X') score *= 0.55f;
+    if (parse_x1(l) != 0) score *= 0.4f;
+    recs.push_back({off, len, score, false});
   }
   if (recs.size() <= (size_t)EP_MAX) { count_ = (uint32_t)recs.size(); heap_caps_free(all); return; }
   size_t drop = recs.size() - EP_MAX;
@@ -258,7 +306,12 @@ void MemorySystem::rewriteEpisodicByScore() {
   out.alloc(allLen + 64);
   size_t kept = 0;
   for (auto& r : recs)
-    if (!r.drop) { out.add(all + r.off, r.len); out.add("\n", 1); kept++; }
+    if (!r.drop) {
+      out.add(all + r.off, r.len);
+      out.add("\n", 1);
+      // count_ 口径=有效行（tombstone 行不算"记忆条数"）
+      if (parse_x1(std::string(all + r.off, r.len)) == 0) kept++;
+    }
   if (out.ok) {
     fs_write_buf(EP_PATH, out.p, out.len);
     count_ = (uint32_t)kept;
@@ -271,9 +324,27 @@ void MemorySystem::rewriteEpisodicByScore() {
 // ================= logEvent / recentContext / recentTurns =================
 // P1-2 写时重要性：不调 LLM、不额外读盘，只看角色和事件标记（1..5）。
 // 检索时 importance 与新鲜度/关键词并列加权，夜间淘汰也可按 i 提权。
+// C4 精化（Generative Agents importance 借鉴）：主人话里的明确指令/提问
+// 比寒暄重要——指令词=5（"记住这条"），问句=4（求答案的话要能被想起）。
 static uint8_t importance_of(const char* role, const std::string& text) {
   uint8_t imp = 2;
-  if (std::strcmp(role, "user") == 0) imp = 3;
+  if (std::strcmp(role, "user") == 0) {
+    imp = 3;
+    static const char* kCmd[] = {"帮我", "记住", "重要", "别忘了", "一定要", "必须", nullptr};
+    for (int i = 0; kCmd[i]; i++)
+      if (text.find(kCmd[i]) != std::string::npos) { imp = 5; break; }
+    if (imp < 5) {
+      size_t n = text.size();
+      if (n >= 3) {
+        // 尾字符问句探测：'?'（半角）或 0xEF（"？"EF BC 9F 三字节的首字节）；
+        // 语气助词与串中问号一并覆盖
+        bool q = text[n - 1] == '?' || (unsigned char)text[n - 1] == 0xEF ||
+                 text.find("？") != std::string::npos ||
+                 text.find("吗") != std::string::npos || text.find("呢") != std::string::npos;
+        if (q) imp = 4;
+      }
+    }
+  }
   if (text.find("【黑匣子】") != std::string::npos) imp = 5;
   else if (text.find("【进化提案】") != std::string::npos) imp = 5;   // PC 侧收割目标，永不低分
   else if (text.find("【目标推进】") != std::string::npos ||
@@ -301,7 +372,14 @@ void MemorySystem::logGoalEvent(const char* role, const std::string& text,
   if (workLen_ < WORK_MAX) workLen_++;
   uint8_t imp = importance_of(role, text);
   if (!goal.empty() && imp < 3) imp = 3;   // 带目标标签的事件至少中等重要
-  appendEpisodic(role, text, imp, goal);
+  lastImp.store((int)imp, std::memory_order_relaxed);
+  // C4 写时分级（InkSpirit 事件分级）：major=高重要（黑匣子/进化提案等 imp5）；
+  // noise=低价值例行事件（魂议/意图留痕/预算这类 imp≤2 的 event——可压缩）；
+  // 其余常规。对话主体（user/aris）恒常规。
+  char grade = 'N';
+  if (imp >= 5) grade = 'M';
+  else if (std::strcmp(role, "event") == 0 && imp <= 2) grade = 'X';
+  appendEpisodic(role, text, imp, goal, grade);
 }
 
 std::string MemorySystem::recentContext(int maxChars) {
@@ -405,6 +483,13 @@ std::string MemorySystem::recallSmart(const std::string& query, int maxChars, bo
     std::string l(all + pos, eol - pos);
     size_t off = pos;
     pos = eol + 1;
+    // C4：噪音行与 tombstone 行不进召回（低价值/已失效的记忆不该被想起）
+    {
+      std::string trim = l;
+      while (!trim.empty() && (trim.front() == ' ' || trim.front() == '\r')) trim.erase(trim.begin());
+      while (!trim.empty() && (trim.back() == ' ' || trim.back() == '\r')) trim.pop_back();
+      if (trim.empty() || parse_x1(trim) != 0 || parse_gr(trim) == 'X') continue;
+    }
     if (!rts.empty() && !l.empty() && pos <= RARE_SCAN_CAP) {
       lineTotal++;
       for (size_t t = 0; t < rts.size(); t++)
@@ -652,9 +737,14 @@ int MemorySystem::moodApply(const std::string& llmText) {
     while (eol < allLen && all[eol] != '\n') eol++;
     std::string l(all + pos, eol - pos);
     pos = eol + 1;
-    while (!l.empty() && (l.front() == ' ' || l.front() == '\r')) l.erase(l.begin());
-    while (!l.empty() && (l.back() == ' ' || l.back() == '\r')) l.pop_back();
-    if (l.empty()) continue;
+    // 行号口径=有效行（line_effective，与 episodicNumberedTail/applyTidyOps 一致）
+    if (!line_effective(l)) {
+      std::string trim = l;
+      while (!trim.empty() && (trim.front() == ' ' || trim.front() == '\r')) trim.erase(trim.begin());
+      while (!trim.empty() && (trim.back() == ' ' || trim.back() == '\r')) trim.pop_back();
+      if (!trim.empty()) { out.add(trim); out.add("\n", 1); }
+      continue;
+    }
     lineno++;
     for (int i = 0; i < nMap; i++)
       if (ln[i] == lineno && set_line_mood(l, mo[i])) applied++;
@@ -736,15 +826,16 @@ void MemorySystem::setSemantic(const std::string& s) {
 // episodicTail 已删（2026-12-21 审计：零调用死符号，被 episodicNumberedTail 取代；
 // 且其把残尾半截行直接拼进 "[...]" 会产出非法 JSON）
 
-std::string MemorySystem::episodicNumberedTail(int n, size_t maxBytes) {
+std::string MemorySystem::episodicNumberedTail(int n, size_t maxBytes, bool includeTombstones) {
   std::lock_guard<std::recursive_mutex> g(mux_);
   if (n < 1) return "";
   size_t allLen = 0;
   char* all = fs_read_alloc(EP_PATH, FILE_CAP, allLen);
   if (all == nullptr) return "";
-  // 号码口径 = 非空行（裁剪规则与下方 lineno/applyTidyOps 完全一致）。旧 '\n'
-  // 计数在文件含空行/纯空白行时 startNo 偏大 → 最新记忆被静默丢出面板与
-  // 晨间整理（2026-12-21 审计 P2，applyTidyOps 行号口径修复的同源残余）
+  // 号码口径 = 有效行（line_effective：非空裁剪 + 非 tombstone）。tombstone 行
+  // 已失效退场：不占行号（云端/面板看不见已删除的记忆，行号也不因此跳号）。
+  // applyTidyOps/moodApply/onRestored 与此同口径（2026-12-22 C4 改版）。
+  // includeTombstones=true（星图通道）：墓碑行额外输出、行号 0，前端画虚影
   int total = 0;
   {
     size_t p2 = 0;
@@ -752,9 +843,7 @@ std::string MemorySystem::episodicNumberedTail(int n, size_t maxBytes) {
       size_t e2 = p2;
       while (e2 < allLen && all[e2] != '\n') e2++;
       std::string l2(all + p2, e2 - p2);
-      while (!l2.empty() && (l2.front() == ' ' || l2.front() == '\r')) l2.erase(l2.begin());
-      while (!l2.empty() && (l2.back() == ' ' || l2.back() == '\r')) l2.pop_back();
-      if (!l2.empty()) total++;
+      if (line_effective(l2)) total++;
       p2 = e2 + 1;
     }
   }
@@ -769,9 +858,18 @@ std::string MemorySystem::episodicNumberedTail(int n, size_t maxBytes) {
     while (eol < allLen && all[eol] != '\n') eol++;
     std::string l(all + pos, eol - pos);
     pos = eol + 1;
-    while (!l.empty() && (l.front() == ' ' || l.front() == '\r')) l.erase(l.begin());
-    while (!l.empty() && (l.back() == ' ' || l.back() == '\r')) l.pop_back();
-    if (l.empty()) continue;
+    if (!line_effective(l)) {
+      if (includeTombstones) {   // 星图：墓碑行以行号 0 输出（画虚影用）
+        std::string row = "0. " + l;
+        bytes += row.size() + 1;
+        tail.push_back(std::move(row));
+        while (bytes > maxBytes && tail.size() > 1) {
+          bytes -= tail.front().size() + 1;
+          tail.pop_front();
+        }
+      }
+      continue;
+    }
     lineno++;
     if (lineno < startNo) continue;
     std::string row = std::to_string(lineno) + ". " + l;
@@ -791,13 +889,31 @@ std::string MemorySystem::episodicNumberedTail(int n, size_t maxBytes) {
   return out;
 }
 
-// ================= applyTidyOps（非空行口径；emb 同步压缩或作废） =================
+// ================= applyTidyOps（有效行口径；C4 改版：del=tombstone + op:grade） =================
+// C4（Graphiti 借鉴）：删除不再物理抹行——插 "x1":<ts> 墓碑后保留在文件里
+//（召回/素材/工作环除名，淘汰时 ×0.4 加速遗忘）。派生删除同墓碑化。
+// 新增 op:grade：[{"n":行号,"op":"grade","g":"M|N|X"}] 让云 LLM 整理时升级/
+// 降级记忆的保留档（major 保护 / noise 加速让位）。
+static bool set_line_gr(std::string& l, char g) {
+  size_t gp = l.find("\"gr\":\"");
+  if (gp != std::string::npos) {
+    l[gp + 6] = g;
+    return true;
+  }
+  size_t ip = l.find("\"i\":");
+  if (ip == std::string::npos) return false;
+  size_t comma = l.find(',', ip);
+  if (comma == std::string::npos) return false;
+  l = l.substr(0, comma + 1) + "\"gr\":\"" + std::string(1, g) + "\"," + l.substr(comma + 1);
+  return true;
+}
+
 void MemorySystem::applyTidyOps(const std::string& opsJson) {
   std::lock_guard<std::recursive_mutex> g(mux_);
   size_t allLen = 0;
   char* all = fs_read_alloc(EP_PATH, FILE_CAP, allLen);
   if (all == nullptr) return;
-  // 第一遍：号码口径 = 非空行（前后空白/CR 已裁）——必须与 episodicNumberedTail 一致
+  // 第一遍：号码口径 = 有效行（line_effective 与 episodicNumberedTail 一致）
   int total = 0;
   {
     size_t pos = 0;
@@ -806,16 +922,15 @@ void MemorySystem::applyTidyOps(const std::string& opsJson) {
       while (eol < allLen && all[eol] != '\n') eol++;
       std::string l(all + pos, eol - pos);
       pos = eol + 1;
-      while (!l.empty() && (l.front() == ' ' || l.front() == '\r')) l.erase(l.begin());
-      while (!l.empty() && (l.back() == ' ' || l.back() == '\r')) l.pop_back();
-      if (!l.empty()) total++;
+      if (line_effective(l)) total++;
     }
   }
   if (!total) { heap_caps_free(all); return; }
   std::vector<char> del(total, 0);
-  int cnt = 0;
+  std::vector<char> grTo(total, 0);   // 0=不改，否则 'M'/'N'/'X'
+  int cnt = 0, gcnt = 0;
   size_t pos = 0;
-  while (cnt < 12) {
+  while (cnt + gcnt < 12) {
     size_t np = opsJson.find("\"n\":", pos);
     if (np == std::string::npos) break;
     size_t ob = opsJson.find('}', np);
@@ -829,21 +944,29 @@ void MemorySystem::applyTidyOps(const std::string& opsJson) {
     }
     if (numStr.empty()) continue;
     long n = strtol(numStr.c_str(), nullptr, 10);
-    // 精确匹配 op 字段（云端 schema [{"n":x,"op":"del"}]）：旧 "del" 模糊匹配
-    // 会被 "del":false 或注释性字样误触发删行+派生连删
-    if (n < 1 || n > total || chunk.find("\"op\":\"del\"") == std::string::npos) continue;
-    if (!del[n - 1]) { del[n - 1] = 1; cnt++; }
+    if (n < 1 || n > total) continue;
+    // op:del——精确匹配（旧 "del" 模糊匹配会被 "del":false 等注释性字样误触发）
+    if (chunk.find("\"op\":\"del\"") != std::string::npos) {
+      if (!del[n - 1]) { del[n - 1] = 1; cnt++; }
+      continue;
+    }
+    // op:grade——{"n":x,"op":"grade","g":"M|N|X"}
+    if (chunk.find("\"op\":\"grade\"") != std::string::npos) {
+      size_t gp = chunk.find("\"g\":\"");
+      char gc = (gp != std::string::npos) ? chunk[gp + 5] : 0;
+      if (gc != 'M' && gc != 'N' && gc != 'X') continue;
+      if (!grTo[n - 1]) { grTo[n - 1] = gc; gcnt++; }
+    }
   }
-  if (!cnt) {
+  if (!cnt && !gcnt) {
     ESP_LOGI(TAG, "整理：模型无可整理项");
     heap_caps_free(all);
     return;
   }
 
-  // P1-4 溯源（LangState/Uproot-lite）：收集被删行的正文与目标标签。
-  // 主事实被删后，同目标下几乎是它复述的行（双向 bigram 覆盖≥0.5）一并失效——
-  // 一起删，防"孤儿复述"留在记忆里继续传播已删除的说法；覆盖<0.5 的独立
-  // 事实不动（2612.14093 破坏性覆盖悬崖：删除必须保守）。
+  // P1-4 溯源（LangState/Uproot-lite）：被删行的正文与目标标签。主事实失效后，
+  // 同目标下几乎是它复述的行（双向 bigram 覆盖≥0.5）一并墓碑化——防"孤儿复述"
+  // 继续传播已删除的说法（2612.14093 破坏性覆盖悬崖：删除必须保守）
   struct DelSeed { std::string x, g; };
   std::vector<DelSeed> seeds;
   {
@@ -854,9 +977,7 @@ void MemorySystem::applyTidyOps(const std::string& opsJson) {
       while (e2 < allLen && all[e2] != '\n') e2++;
       std::string l(all + p2, e2 - p2);
       p2 = e2 + 1;
-      while (!l.empty() && (l.front() == ' ' || l.front() == '\r')) l.erase(l.begin());
-      while (!l.empty() && (l.back() == ' ' || l.back() == '\r')) l.pop_back();
-      if (l.empty()) continue;
+      if (!line_effective(l)) continue;
       ln++;
       if (ln <= total && del[ln - 1]) {
         DelSeed s;
@@ -867,48 +988,64 @@ void MemorySystem::applyTidyOps(const std::string& opsJson) {
     }
   }
 
+  size_t nl = 0;
+  for (size_t i = 0; i < allLen; i++) if (all[i] == '\n') nl++;
   PsBuf out;
-  out.alloc(allLen + 64);
-  int lineno = 0, kept = 0, derived = 0;
+  out.alloc(allLen + nl * 24 + 64);   // tombstone/grade 行内插字段的余量
+  uint32_t xts = (time(nullptr) > 1700000000) ? (uint32_t)time(nullptr) : 1;
+  int lineno = 0, tmb = 0, graded = 0, keptEff = 0, keptAll = 0;
   pos = 0;
   while (pos < allLen) {
     size_t eol = pos;
     while (eol < allLen && all[eol] != '\n') eol++;
     std::string l(all + pos, eol - pos);
     pos = eol + 1;
-    // 与第一遍同一裁剪口径（旧实现这里不裁，CRLF/纯空白行会让行号整体错位→删错记忆）
-    while (!l.empty() && (l.front() == ' ' || l.front() == '\r')) l.erase(l.begin());
-    while (!l.empty() && (l.back() == ' ' || l.back() == '\r')) l.pop_back();
-    if (l.empty()) continue;
+    if (!line_effective(l)) {   // 空行清掉；已有墓碑的行原样保留
+      std::string trim = l;
+      while (!trim.empty() && (trim.front() == ' ' || trim.front() == '\r')) trim.erase(trim.begin());
+      while (!trim.empty() && (trim.back() == ' ' || trim.back() == '\r')) trim.pop_back();
+      if (!trim.empty()) { out.add(trim); out.add("\n", 1); keptAll++; }
+      continue;
+    }
     lineno++;
-    if (lineno <= total && del[lineno - 1]) continue;
-    // 派生删除：与某条被删行同源（g 标签相同）且正文高度重叠
-    if (!seeds.empty()) {
+    bool stone = false;
+    if (lineno <= total && del[lineno - 1]) {
+      stone = true;   // 显式删除 → 墓碑化（物理保留）
+    } else if (!seeds.empty()) {
+      // 派生墓碑：与某条被删行同源（g 标签相同）且正文高度重叠
       std::string gx = parse_gtag(l);
       if (!gx.empty()) {
         std::string lx = utf8_cut(extract_x(l), 80);
         if (!lx.empty()) {
-          bool drop = false;
           for (auto& sd : seeds) {
             if (sd.g.empty() || sd.g != gx) continue;
             float cov = (bigram_coverage(sd.x, lx) + bigram_coverage(lx, sd.x)) * 0.5f;
-            if (cov >= 0.5f) { drop = true; break; }
+            if (cov >= 0.5f) { stone = true; break; }
           }
-          if (drop) { derived++; continue; }
         }
       }
     }
+    if (stone) {
+      out.add(tombstone_line(l, xts));
+      out.add("\n", 1);
+      keptAll++;
+      tmb++;
+      continue;
+    }
+    if (lineno <= total && grTo[lineno - 1] && set_line_gr(l, grTo[lineno - 1])) graded++;
     out.add(l);
     out.add("\n", 1);
-    kept++;
+    keptAll++;
+    keptEff++;
   }
   heap_caps_free(all);
   if (out.ok) {
     fs_write_buf(EP_PATH, out.p, out.len);
-    count_ = (uint32_t)kept;
-    ESP_LOGI(TAG, "整理完成：删 %d 条（含溯源派生 %d 条），剩 %d 条", cnt + derived, derived, kept);
+    count_ = (uint32_t)keptEff;
+    ESP_LOGI(TAG, "整理完成：墓碑 %d 条（本轮显式删 %d），改档 %d，有效剩 %d 条",
+             tmb, cnt, graded, keptEff);
   } else {
-    // 失败不再打成功账（审计 P2）：写入失败本轮删除未生效，只报警告不给统计
+    // 失败不再打成功账（审计 P2）：写入失败本轮变更未生效，只报警告不给统计
     ESP_LOGW(TAG, "晨间整理写入失败（盘满/内存），本轮未生效");
   }
 }
@@ -938,17 +1075,15 @@ void MemorySystem::onRestored() {
   size_t allLen = 0;
   char* all = fs_read_alloc(EP_PATH, FILE_CAP, allLen);
   if (all != nullptr) {
-    // 与 episodicNumberedTail/applyTidyOps 同口径：非空行（首尾空白/CR 裁剪后）
-    // 计数。旧按 '\n' 计数把空行/残尾也算进总数，行号与整理面板错位（审计 P2）
+    // 与 episodicNumberedTail/applyTidyOps/moodApply 同口径：有效行
+    //（line_effective=非空裁剪 + 非 tombstone）计数
     size_t p = 0;
     while (p < allLen) {
       size_t e = p;
       while (e < allLen && all[e] != '\n') e++;
       std::string l(all + p, e - p);
       p = e + 1;
-      while (!l.empty() && (l.front() == ' ' || l.front() == '\r')) l.erase(l.begin());
-      while (!l.empty() && (l.back() == ' ' || l.back() == '\r')) l.pop_back();
-      if (!l.empty()) count_++;
+      if (line_effective(l)) count_++;
     }
     heap_caps_free(all);
   }
@@ -972,9 +1107,7 @@ void MemorySystem::reloadWork() {
     while (eol < allLen && all[eol] != '\n') eol++;
     std::string l(all + pos, eol - pos);
     pos = eol + 1;
-    while (!l.empty() && (l.front() == ' ' || l.front() == '\r')) l.erase(l.begin());
-    while (!l.empty() && (l.back() == ' ' || l.back() == '\r')) l.pop_back();
-    if (l.empty()) continue;
+    if (!line_effective(l)) continue;   // 墓碑行不回工作环（已失效的记忆不再被"想起"）
     if (l.find("\"r\":\"") == std::string::npos || l.find("\"x\":\"") == std::string::npos) continue;
     tail.push_back(std::move(l));
     if ((int)tail.size() > WORK_MAX) tail.pop_front();

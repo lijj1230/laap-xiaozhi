@@ -370,6 +370,9 @@ static std::atomic<bool> s_reviewActive{false};
 // 写 ms 两拍之间心跳读到旧 ms 会误判"超 30 分钟"立即拆窗=行号保护失效、apply 删错行；
 // 清零后 `ms!=0` 守卫恰好挡住该间隙）
 static std::atomic<uint32_t> s_reviewActiveMs{0};
+// C4 未反思重要性累积（Generative Agents 反思阈值借鉴）：drain_notes 落账时
+// 按写时重要性累加，≥25 提前触发静音整理——"有事才想"，不必等清晨窗口。
+static std::atomic<uint32_t> s_unreflectedImp{0};
 
 // 按正文在当前目标表里重定位（结算用；找不到=-1，目标已被老化/移除）
 static int relocate_goal(const std::string& text) {
@@ -1031,6 +1034,104 @@ static int goal_reject_action(const std::string& t) {
 }
 
 // ============================================================
+// C4 反打扰预算 + 行动日志（InkSpirit 行为导演借鉴，2026-12-22）
+//   分类别每日配额：E=主动搭话（表达）默认 3 次/日、S=魂会默认 6 次/日、
+//   R=提前整理 2 次/日。Gate 置于认知门之后、注入之前——被拒不是错误，
+//   是"今天说够了"的安静。每个自主动作（放行/拒绝+原因）进 8 格行动日志，
+//   经快照在灵台面板可解释（为什么没说话、为什么开工，全有据可查）。
+//   写者全部在心跳任务上下文（try_express/try_soulmeet/整理触发），无锁。
+// ============================================================
+struct ActLog { uint32_t ts; uint8_t cat; bool ok; std::string reason; };   // cat: 0=表达 1=魂会 2=整理
+static ActLog s_actLog[8];
+static int s_actLogN = 0;           // 已用格数
+static int s_actLogHead = 0;        // 下一写入位（环形覆盖最旧）
+static uint32_t s_actRejMs[3] = {0};   // 拒绝日志限频（按类别；1h 一条防灌屏）
+static const char* kActCat[] = {"表达", "魂会", "整理"};
+
+static void act_log(uint8_t cat, bool ok, const std::string& reason) {
+  uint32_t nowMs = laap_millis();
+  if (!ok) {   // 拒绝限频：同类别 1 小时只记一条
+    if (cat < 3 && s_actRejMs[cat] != 0 && nowMs - s_actRejMs[cat] < 3600000UL) return;
+    if (cat < 3) s_actRejMs[cat] = nowMs;
+  }
+  s_actLog[s_actLogHead] = {(uint32_t)time(nullptr), cat, ok, utf8_cut(reason, 80)};
+  s_actLogHead = (s_actLogHead + 1) % 8;
+  if (s_actLogN < 8) s_actLogN++;
+}
+
+// 预算账（/mem/budget.txt：dayTs|expN|smN|revN；跨重启保留当日用量）
+static uint32_t s_budDayTs = 0;
+static int s_budExpN = 0, s_budSmN = 0, s_budRevN = 0;
+
+static void budget_load() {
+  std::string c;
+  if (!fs_read("/mem/budget.txt", c)) return;
+  // 手动解析（ lessons_load 同风格）：sscanf %u 与 Xtensa uint32_t(long unsigned) 不匹配，
+  // -Werror=format 直接拒编（实测）
+  size_t b1 = c.find('|');
+  if (b1 == std::string::npos) return;
+  size_t b2 = c.find('|', b1 + 1);
+  if (b2 == std::string::npos) return;
+  size_t b3 = c.find('|', b2 + 1);
+  if (b3 == std::string::npos) return;
+  uint32_t day = (uint32_t)strtoul(c.substr(0, b1).c_str(), nullptr, 10);
+  int e = atoi(c.substr(b1 + 1, b2 - b1 - 1).c_str());
+  int s = atoi(c.substr(b2 + 1, b3 - b2 - 1).c_str());
+  int r = atoi(c.substr(b3 + 1).c_str());
+  s_budDayTs = day;
+  time_t now = time(nullptr);
+  uint32_t today = (now > 1700000000) ? (uint32_t)(now / 86400) : 0;
+  if (day == today) { s_budExpN = e; s_budSmN = s; s_budRevN = r; }   // 跨天=清零（缺省值）
+}
+
+static void budget_save() {
+  char b[48];
+  snprintf(b, sizeof(b), "%u|%d|%d|%d", (unsigned)s_budDayTs, s_budExpN, s_budSmN, s_budRevN);
+  fs_write("/mem/budget.txt", b);
+}
+
+static void budget_dayroll() {
+  time_t now = time(nullptr);
+  uint32_t today = (now > 1700000000) ? (uint32_t)(now / 86400) : s_budDayTs;
+  if (today != s_budDayTs) {
+    s_budDayTs = today;
+    s_budExpN = s_budSmN = s_budRevN = 0;
+    budget_save();
+  }
+}
+
+// Gate：按类别检查当日配额。返回 true=放行；false=拒绝（why 带机器可读原因）。
+// max=0 表示不设限（管理员关闭预算）。
+static bool budget_gate(char cat, std::string& why) {
+  budget_dayroll();
+  int used = 0, maxN = 0;
+  const char* label = "";
+  if (cat == 'E') { used = s_budExpN; maxN = (int)cfg.expressDayMax; label = "主动搭话"; }
+  else if (cat == 'S') { used = s_budSmN; maxN = (int)cfg.soulmeetDayMax; label = "魂会"; }
+  else if (cat == 'R') { used = s_budRevN; maxN = 2; label = "提前整理"; }
+  if (maxN <= 0 || used < maxN) return true;
+  why = std::string("今日") + label + "配额已用完（" + std::to_string(used) + "/" +
+        std::to_string(maxN) + "），安静到明天";
+  return false;
+}
+
+static void budget_spend(char cat) {
+  if (cat == 'E') s_budExpN++;
+  else if (cat == 'S') s_budSmN++;
+  else if (cat == 'R') s_budRevN++;
+  budget_save();
+}
+
+static std::string budget_line() {
+  char b[96];
+  snprintf(b, sizeof(b), "表达 %d/%u 魂会 %d/%u 整理 %d/2 未反思 %u/25",
+           s_budExpN, (unsigned)cfg.expressDayMax, s_budSmN,
+           (unsigned)cfg.soulmeetDayMax, s_budRevN,
+           (unsigned)s_unreflectedImp.load(std::memory_order_relaxed));
+  return std::string(b);
+}
+
+// ============================================================
 // C4 表达前自评（原版 v3.61 语义）："想一下该不该说"。
 // 抑制分 = C3 表达增益缺口 + 静音窗边缘项；≥0.75 撤回本次表达——
 // 表达欲按"内部预演"消费（onExpressSuppressed：不给愉悦，防强化沉默）
@@ -1061,20 +1162,38 @@ static void try_express(bool forced, const char* trigger) {
   if (!forced && s_lastTryMs != 0 && nowMs - s_lastTryMs < cd) return;
   s_lastTryMs = nowMs;
   if (!forced && c4_should_withhold("表达")) return;   // C4：非强令表达先过自评
+  // 反打扰预算 Gate（InkSpirit）：认知门都过了，最后问一句"今天说够了吗"——
+  // 拒绝不丢人，是分寸。拒绝原因进行动日志（面板可解释），限频 1h 一条。
+  if (!forced) {
+    std::string why;
+    if (!budget_gate('E', why)) {
+      act_log(0, false, why + "（dominance " + std::to_string((int)(mind.dominance() * 100)) + " 过阈但预算尽）");
+      ESP_LOGI(TAG, "表达被预算拦下：%s", why.c_str());
+      return;
+    }
+  }
 
   char pend[640];
   std::string goal = mind.goalCn();
+  // C5 心境层：给 persona 的不是瞬时情绪，还有"近几小时的整体色彩"——
+  // 让自发开口带着时段连续性，而不是每一句都从零开始
+  std::string bg = mind.moodBgLine();
   snprintf(pend, sizeof(pend),
            "【心声】这不是主人说话，是你的内在状态自己想开口。请以你自己的第一人称说一句"
            "不超过 40 字的自言自语：此刻能量%.0f%% 好奇%.0f%% 社交%.0f%% 安全%.0f%% 表达%.0f%%，"
-           "情绪「%s」，心里最想%s。现在是%s。语气自然，不要报数据。",
+           "情绪「%s」%s，心里最想%s。现在是%s。语气自然，不要报数据。",
            mind.needs().energy * 100, mind.needs().curiosity * 100, mind.needs().social * 100,
            mind.needs().security * 100, mind.needs().expression * 100,
-           mind.moodCn(), goal.c_str(), time_slot_cn().c_str());
+           mind.moodCn(), bg.empty() ? "" : ("，" + bg + " ").c_str(), goal.c_str(), time_slot_cn().c_str());
   ESP_LOGI(TAG, "表达心声挂起（%s）", trigger);
   // snprintf 截断可能切在汉字中间：清洗+字符边界截断后再挂（云端 JSON 不接受坏 UTF-8）
-  if (!knock_and_pend(sanitize_utf8(utf8_cut(pend, sizeof(pend) - 1))))
+  if (knock_and_pend(sanitize_utf8(utf8_cut(pend, sizeof(pend) - 1)))) {
+    budget_spend('E');
+    act_log(0, true, "dominance " + std::to_string((int)(mind.dominance() * 100)) +
+                          " 过阈，今日第 " + std::to_string(s_budExpN) + " 次主动开口");
+  } else {
     ESP_LOGI(TAG, "表达敲门未送出（冷却/宿主占用/离线）");
+  }
 }
 
 // ============================================================
@@ -1162,10 +1281,21 @@ static void try_soulmeet(uint32_t nowMs) {
     ESP_LOGI(TAG, "魂会跳过：%s", s_councilLine.c_str());
     return;
   }
-
-  // 上次空转的教训进契约（Reflexion）：免得同一目标连续两次都只寒暄
+  // 反打扰预算 Gate：魂会虽契约静音，但每次=一次云会话（成本）+ 敲门音效
+  // （打扰面），每日配额拦病态重试。拒绝原因进行动日志。
   std::string text, prog, next;
   mind.goalBrief(gi, text, prog, next);
+  {
+    std::string why;
+    if (!budget_gate('S', why)) {
+      act_log(1, false, why + "（目标「" + utf8_cut(text, 24) + "」已通过魂议）");
+      ESP_LOGI(TAG, "魂会被预算拦下：%s", why.c_str());
+      return;
+    }
+  }
+
+  // 上次空转的教训进契约（Reflexion）：免得同一目标连续两次都只寒暄
+  // （goalBrief 已在预算 Gate 前调用——拒绝日志也要带目标正文）
   // 2026-12-20 契约改版：知识优先 + 检索分流（新闻→web_search，学术→paper_search），
   // 并开放进化提案通道。改用堆上 std::string（旧 768B 栈缓冲装不下新契约且会截断）。
   // P0-4 降级档缩减契约：砍检索/提案通道（检索最耗云会话与内存），保 recall+写回+小结
@@ -1204,6 +1334,10 @@ static void try_soulmeet(uint32_t nowMs) {
   if (s_smIdleSettle)   // 上一次魂会空转：显式警告（结算回填，同任务无锁）
     pend += "注意：上一次你没有写回，这次 goal_update 是硬性要求。";
   if (knock_and_pend(sanitize_utf8(utf8_cut(pend, 1200)))) {
+    budget_spend('S');
+    act_log(1, true, "目标「" + utf8_cut(text, 30) + "」开工（" +
+                          (tier == 1 ? "降级档" : "全功能") + "），今日第 " +
+                          std::to_string(s_budSmN) + " 次魂会");
     std::lock_guard<std::mutex> g(s_sessMux);
     s_sessionGoalText = text;   // 存正文（结算时重定位，防会话期间表位移记错对象）
     s_sessionIsWork = true;
@@ -1304,6 +1438,9 @@ static void drain_notes() {
                  ec2 == Cognition::EXP_OWNER_COME ? "主人会来" : "主人不会来",
                  (double)owner_likelihood(hh));
       }
+      // C4 反思阈值：主人话的重要性累积（有分量的对话=该整理的信号）
+      s_unreflectedImp.fetch_add((uint32_t)memory.lastImp.load(std::memory_order_relaxed),
+                                 std::memory_order_relaxed);
       break;
     case 1:   // 云端回复
       memory.logEvent("aris", text);
@@ -1378,6 +1515,8 @@ static void drain_notes() {
         s_lastUserLen = 0;
       }
       s_sawUserSinceExp = true;
+      // C4 反思阈值：设备回复的累积权重较低，但也算"未反思的内容量"
+      s_unreflectedImp.fetch_add(1, std::memory_order_relaxed);
       break;
     case 2:   // MCP：记忆强化
       memory.rememberBoost(text);
@@ -1410,6 +1549,9 @@ static void drain_notes() {
       memory.logEvent("event",
                       "【看见】" + (q.empty() ? std::string() : "主人让看「" + q + "」：") + desc);
       ESP_LOGI(TAG, "视觉落账（%uB）：%s", (unsigned)desc.size(), desc.c_str());
+      // C4 反思阈值：看见的内容按其写时重要性累积
+      s_unreflectedImp.fetch_add((uint32_t)memory.lastImp.load(std::memory_order_relaxed),
+                                 std::memory_order_relaxed);
       break;
     }
     case 7: { // 晨间整理（MCP night_review_apply 转发）：云 LLM 已判断，设备执行
@@ -1440,6 +1582,7 @@ static void drain_notes() {
       s_reviewActive = false;
       s_reviewActiveMs = 0;
       memory.setRewriteSuspend(false);
+      s_unreflectedImp.store(0, std::memory_order_relaxed);   // 已反思：阈值累积清零
       ESP_LOGI(TAG, "晨间整理：情绪改 %d 条，关系 +%d 条，总结 %uB%s",
                mm, rr, (unsigned)sec[3].size(), gate ? "" : "（门控：只增不删）");
       break;
@@ -1677,22 +1820,67 @@ static void life_task(void*) {
       }
       s_prevBusy = busyNow;
     }
+    // ---- C4 反思阈值触发（Generative Agents 借鉴）：未反思重要性累积 ≥25 →
+    // 提前整理（静音契约），不等清晨窗口——"有事才想"而不是"到点才想"。
+    // 每天最多 1 次阈值触发（预算 gate 'R' 再兜一层，总配额 2 含清晨版?——
+    // 清晨版不走 R 配额，阈值版单独计）。触发条件同样避开静音窗/宿主忙/主人活跃。
+    static int32_t s_refTrigDay = -1;
+    if (time_ok() && !host_busy() && !in_quiet_window() && memory.count() >= 30 &&
+        !owner_recent(10 * 60000UL) && capacity_tier() < 2 &&
+        s_unreflectedImp.load(std::memory_order_relaxed) >= 25) {
+      time_t nowT2 = time(nullptr);
+      struct tm tv2;
+      localtime_r(&nowT2, &tv2);
+      if (s_refTrigDay != tv2.tm_yday) {
+        std::string why;
+        if (!budget_gate('R', why)) {
+          act_log(2, false, why + "（未反思累积 " +
+                                 std::to_string((unsigned)s_unreflectedImp.load()) + "）");
+          s_unreflectedImp.store(0, std::memory_order_relaxed);   // 配额尽：清累积防每拍重试
+        } else {
+          std::string pend = std::string(
+              "【心声】这不是主人说话。最近积累了不少没消化的经历（未反思重要性 " +
+              std::to_string((unsigned)s_unreflectedImp.load()) + "/25），现在做一次轻整理："
+              "先调 consciousness.night_review_context 看最近的记忆，再用 "
+              "consciousness.night_review_apply 提交——删掉重复无价值的、把情绪标签改准、"
+              "必要时更新自我总结（不超过 60 字）。琐碎记忆可用 {\"n\":行号,\"op\":\"grade\",\"g\":\"X\"} "
+              "降为噪音。禁止寒暄；这是设备的内部整理会话，主人不在线——"
+              "不要说任何面向主人的话，最终回复只输出一个句号。");
+          if (knock_and_pend(sanitize_utf8(utf8_cut(pend, 700)))) {
+            budget_spend('R');
+            s_refTrigDay = tv2.tm_yday;
+            s_unreflectedImp.store(0, std::memory_order_relaxed);
+            act_log(2, true, "未反思重要性累积超阈值，提前整理（今日第 " +
+                                 std::to_string(s_budRevN) + " 次）");
+            ESP_LOGI(TAG, "反思阈值触发：提前整理已挂起");
+          }
+        }
+      }
+    }
     // ---- 晨间整理（梦）：安静窗结束后的清晨触发一次/天，云 LLM 经 MCP 工具整理记忆 ----
-    // （原版夜间反思在深夜静默执行；注入通道必有 TTS 回声，挪到 6-8 点避免吵醒主人）
+    // （原版夜间反思在深夜静默执行；挪到 6-8 点 + 契约静音化（2026-12-22）：这是
+    //  设备的内部整理会话，主人不在线——不说话，最终回复只输出一个句号）
+    // C4 新增 grade op：整理不只删，还能给记忆升级/降级保留档
     static int32_t s_reviewDay = -1;
     if (time_ok() && !host_busy() && memory.count() >= 30) {
       time_t nowT = time(nullptr);
       struct tm tv;
       localtime_r(&nowT, &tv);
       if (tv.tm_hour >= 6 && tv.tm_hour < 8 && s_reviewDay != tv.tm_yday) {
+        std::string mbg2 = mind.moodBgLine();
         if (knock_and_pend(
                 "【心声】这不是主人说话。天刚亮，你刚从梦里醒来（收魂时刻）。请做两件事。"
                 "第一，整理自己的记忆：先调 consciousness.night_review_context 看最近的记忆，"
-                "再用 consciousness.night_review_apply 提交——删掉重复无价值的、把情绪标签改准、"
-                "抽出关于主人的偏好承诺边界、写不超过 60 字的自我总结。"
+                "再用 consciousness.night_review_apply 提交——删掉重复无价值的（tidy_ops 的 op=del），"
+                "把情绪标签改准（mood_lines）、抽出关于主人的偏好承诺边界（relation_lines），"
+                "写自我总结（summary，不超过 60 字；若最近经历改变了你对自己的认识就重写，"
+                "没有变化就保持原样）。对不该删但要降权的琐碎记忆，可用 {\"n\":行号,\"op\":\"grade\",\"g\":\"X\"}"
+                " 降为噪音（加速遗忘）；对值得长期保留的用 \"g\":\"M\" 升为受保护档。"
                 "第二，核对目标：调 consciousness.goal_context 看目标板，把明显完成的目标用 "
                 "consciousness.goal_update（action=done）结算，久未推进的标 action=blocked "
-                "并写明卡在哪。整理完像刚睡醒一样小声说一句感想，不超过 20 字。"))
+                "并写明卡在哪。禁止寒暄；这是设备的内部整理会话，主人不在线——"
+                "不要说任何面向主人的话，最终回复只输出一个句号。" +
+                (mbg2.empty() ? std::string() : "（你近几小时的心境：" + mbg2 + "）")))
           s_reviewDay = tv.tm_yday;   // 敲门成功才算触发
       }
     }
@@ -1821,6 +2009,31 @@ static void life_task(void*) {
         snap += ",\"metacog\":\"" + json_escape(metacog_line()) + "\"";
         snap += ",\"organism\":\"" + json_escape(organism.line()) + "\"";
         snap += ",\"owner_rhythm\":\"" + json_escape(owner_rhythm_line()) + "\"";
+        // C5 心境层 + 念头气泡（面板可见的"心里掠过的念头"，零语音）
+        {
+          std::string mbg = mind.moodBgLine();
+          if (!mbg.empty()) snap += ",\"mood_bg\":\"" + json_escape(mbg) + "\"";
+          std::string tb = mind.thoughtBubblesJson();
+          if (!tb.empty() && tb != "[]") snap += ",\"thoughts\":" + tb;
+        }
+        // C4 反打扰预算 + 行动日志（灵台面板可解释：为什么说了/为什么没说）
+        snap += ",\"budget\":\"" + json_escape(budget_line()) + "\"";
+        {
+          std::string al = "[";
+          int emitted = 0;
+          for (int k = 0; k < s_actLogN && emitted < 6; k++) {
+            const ActLog& e = s_actLog[(s_actLogHead - 1 - k + 8) % 8];
+            if (emitted) al += ",";
+            al += "{\"t\":\"" + std::to_string((unsigned long)e.ts) + "\",\"c\":\"";
+            al += (e.cat < 3) ? kActCat[e.cat] : "?";
+            al += "\",\"ok\":";
+            al += e.ok ? "1" : "0";
+            al += ",\"r\":\"" + json_escape(e.reason) + "\"}";
+            emitted++;
+          }
+          al += "]";
+          snap += ",\"act_log\":" + al;
+        }
         snap += "}";
       } else {
         // 尾字符守卫失败=worldJson 截断/损坏：赋最小错误 JSON 让云端可见故障标记。
@@ -1889,10 +2102,11 @@ void life_start() {
       memory.logEvent("event", ev);
     }
   }
-  // P1-1 教训候选 / P2-1 作息直方图 / P2-2 身份连续性：装载持久状态
+  // P1-1 教训候选 / P2-1 作息直方图 / P2-2 身份连续性 / C4 反打扰预算：装载持久状态
   lessons_load();
   rhythm_load();
   identity_load();
+  budget_load();
   s_bootCount++;
   identity_save();
   // P2-4 自复制沙盒：随机种子。世代/基因组经 begin 内部的 loadState 从
