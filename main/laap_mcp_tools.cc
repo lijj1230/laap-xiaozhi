@@ -27,6 +27,10 @@
 #include "laap_config.h"   // consciousness.tune：节奏调参落 NVS
 #include "laap_life.h"
 #include "laap_search.h"
+#include "laap_memory.h"   // consciousness.research_note：笔记落情景记忆
+#include "laap_cognition.h"  // research_note：焦点目标关联
+#include "laap_skills.h"   // research_note：utf8_cut
+#include "laap_util.h"     // research_note：sanitize_utf8
 
 #include <esp_log.h>
 #include <atomic>
@@ -341,7 +345,11 @@ void laap_register_consciousness_tools() {
                 "papers: title, first author, year, abstract snippet, DOI — ranked by "
                 "relevance. Use this for learning/evolution goals about theory, principles, "
                 "research or technical mechanisms. For news/fresh events use self.web_search. "
-                "If the abstracts already answer the question, stop and write the progress.",
+                "If the abstracts already answer the question, stop and write the progress. "
+                "IMPORTANT: after distilling a paper's key findings worth keeping for future "
+                "research, persist them to the device memory with consciousness.research_note "
+                "(one note per paper/insight, in Chinese, ≤300 chars: point + conclusion + DOI). "
+                "The abstract alone will be lost — the distilled note is what the device remembers.",
                 PropertyList({Property("query", kPropertyTypeString).SetMaxLength(100)}),
                 [](const PropertyList& properties) -> ReturnValue {
                     std::string hit = laap::laapSearch.searchPapers(
@@ -352,6 +360,42 @@ void laap_register_consciousness_tools() {
                     return hit;
                 });
     if (paper_tool != nullptr) paper_tool->set_run_off_main(true);
+
+    // 研究笔记落盘（2026-12-22 需求）：云端 LLM 检索论文后只拿到摘要——提炼出的
+    // 研究结论经本工具写回设备记忆（目标关联的情景记忆 + 工作区提示），否则提炼
+    // 结果只存在于那轮对话里，设备下次研究无从引用。主人主动对话中的研究内容走
+    // log_turn 既有通道，本工具主要服务魂会的自主研究闭环。
+    auto* rn_tool = mcp.AddTool(
+        "consciousness.research_note",
+        "Persist a distilled RESEARCH NOTE to the device memory (evolution goals, "
+        "self-research). Use after self.paper_search or web research when you found "
+        "something worth remembering for future work: key point + conclusion, in Chinese, "
+        "≤300 chars. One note per insight; do not dump raw abstracts. This is the only way "
+        "research findings survive into the device's long-term memory.",
+        PropertyList({Property("note", kPropertyTypeString).SetMaxLength(400)}),
+        [](const PropertyList& properties) -> ReturnValue {
+            std::string note = laap::sanitize_utf8(
+                laap::utf8_cut(properties["note"].value<std::string>(), 300));
+            if (note.empty())
+                return std::string("（笔记为空，未保存）");
+            std::string ftxt;
+            int fg = laap::mind.focusGoal();
+            if (fg >= 0) {
+                std::string pp, nn;
+                laap::mind.goalBrief(fg, ftxt, pp, nn);
+            }
+            if (!ftxt.empty())
+                laap::memory.logGoalEvent("event", "【研究笔记】" + note, ftxt);
+            else
+                laap::memory.logEvent("event", "【研究笔记】" + note);
+            laap::mind.submitWorkspace("research",
+                                       "研究笔记：" + laap::utf8_cut(note, 60), 0.50f);
+            ESP_LOGI("laap_mcp", "研究笔记落盘（%uB，目标：%s）", (unsigned)note.size(),
+                     ftxt.empty() ? "无" : laap::utf8_cut(ftxt, 24).c_str());
+            return std::string("研究笔记已存入记忆" +
+                               (ftxt.empty() ? "。" : ("（关联目标「" + laap::utf8_cut(ftxt, 24) + "」）。")));
+        });
+    if (rn_tool != nullptr) rn_tool->set_run_off_main(true);
 
     // 远程升级（LAAP，2026-12-21）：主人不在家时经对话触发远程烧录——设备从静态
     // 版本源（sdkconfig.laap 的 CONFIG_OTA_URL，Gitee raw ota.json）检查版本，

@@ -1179,7 +1179,9 @@ static void try_soulmeet(uint32_t nowMs) {
         "①用 consciousness.recall 查上次做到哪；"
         "②用 consciousness.goal_update 写回一步实质进展或下一步"
         "（goal 填目标正文或开头，action=progress/next/blocked/done，note 一句话）；"
-        "③一句小结。目标已完成就直接 action=done。禁止寒暄。";
+        "③目标已完成就直接 action=done。禁止寒暄；"
+        "这是设备的内部思考会话，主人不在线——不要说任何面向主人的话，"
+        "最终回复只输出一个句号。";
   } else {
     pend =
         "【魂会】这不是主人说话。现在做一次目标推进，围绕目标「" + utf8_cut(text, 40) + "」：" +
@@ -1190,8 +1192,12 @@ static void try_soulmeet(uint32_t nowMs) {
         "新闻/时事用 self.web_search；"
         "③用 consciousness.goal_update 把关键进展或下一步写回（goal 填目标正文或开头，"
         "action=progress/next/blocked/done，note 一句话）；"
-        "④若发现能改进你自身固件或能力的想法，用 consciousness.record_insight 记一条提案；"
-        "⑤最后一两句小结。目标已完成就直接 action=done。禁止寒暄。";
+        "④检索到的有价值论文/结论，先经你提炼成研究笔记（中文，≤300 字，要点+结论），"
+        "用 consciousness.research_note 落回设备记忆，供后续研究引用；"
+        "⑤若发现能改进你自身固件或能力的想法，用 consciousness.record_insight 记一条提案；"
+        "⑥目标已完成就直接 action=done。禁止寒暄；"
+        "这是设备的内部思考会话，主人不在线——不要说任何面向主人的话，"
+        "最终回复只输出一个句号。";
   }
   // P1-1：客观统计标签注入（外部统计非自报）——云端按真实历史表现校准行动
   pend += "【客观状态】" + metacog_line() + "（设备侧统计）。";
@@ -1625,11 +1631,11 @@ static void life_task(void*) {
     identity_ensure_time();
     // P2-4 自复制沙盒：仅空闲时，每 30 秒最多 48 条指令
     if ((s_beatNo % 3) == 0 && !host_busy()) organism.tick(48);
-    // ---- 意图提醒：对话结束后（主人安静下来）心里有惦记的事就自然提一句 ----
-    // 边沿（忙→闲）只负责"武装"；真正开口要等主人安静 ≥3 分钟 + 宿主空闲——
-    // 否则会在问答/教学的间隙抢话（2026-10-11 实测：开机后首轮教学答完 10 秒
-    // 就插话；旧逻辑 s_lastRemindMs==0 使每次开机后第一轮必插）。冷却 60 分钟
-    // 防每轮都提；多目标轮转（每次提一个，不重复唠叨同一个）
+    // ---- 意图提醒（2026-12-22 需求：静默化）——设备不再主动开口提目标，目标情况
+    // 只在主人主动询问时经 get_status 的 goal_board 汇报。惦记仍留痕：事件进记忆
+    // （晨间整理可压缩）+ 提案进工作区（面板目标板卡可见），不占表达冷却/预算 ----
+    // 边沿（忙→闲）只负责"武装"；主人安静 ≥8 分钟才留痕。冷却 60 分钟防灌水；
+    // 多目标轮转（每次留一条，不重复念叨同一个）
     static bool s_prevBusy = false;
     static bool s_remindArmed = false;
     static uint32_t s_lastRemindMs = 0;
@@ -1643,12 +1649,11 @@ static void life_task(void*) {
           mind.lastUserMs != 0 && (int32_t)(nowMs - mind.lastUserMs) < 300000) {
         if (s_lastRemindMs == 0 || nowMs - s_lastRemindMs > cd) s_remindArmed = true;
       }
-      // 开口：主人安静 ≥8 分钟才提（3 分钟=还在现场，一开口就是"主人刚聊完又冒一句"，
-      // 且云端对这种模板会收敛成同一句空话——实测与白天条目几乎逐字重复）
+      // 留痕：主人安静 ≥8 分钟（与旧开口时机一致；只是不再出声）
       if (s_remindArmed && !busyNow && mind.intentCount() > 0 && !in_quiet_window() &&
           !owner_recent(8 * 60000UL)) {
         // P1 目标轮转：只在**活跃**目标里轮转（提醒一个已完成/受阻的目标会显得糊涂），
-        // s_remindSeq 取模避免永远只提第一条；提醒只是念到，不算推进（不刷 lastWorked）
+        // s_remindSeq 取模避免永远只记第一条
         int activeN = mind.activeGoalCount();
         if (activeN == 0) {
           s_remindArmed = false;
@@ -1658,18 +1663,15 @@ static void life_task(void*) {
           if (gi < 0 || !mind.goalBrief(gi, idea, prog, next) || idea.empty()) {
             s_remindArmed = false;   // 目标已过期/被删：等下一轮对话重新武装
           } else {
-            char pend[640];
-            snprintf(pend, sizeof(pend),
-                     "【心声】主人安静了一会儿，还在附近。你一直惦记着：「%s」。"
-                     "开口第一句必须提到这件事（例如「我还惦记着…」），再说一两句你的想法；"
-                     "禁止说「休息了一会儿」「发了会儿呆」「看看周围」这类空话；不要连问多个问题。",
-                     idea.c_str());
-            if (knock_and_pend(sanitize_utf8(utf8_cut(pend, sizeof(pend) - 1)))) {
-              s_remindSeq++;
-              s_lastRemindMs = nowMs;
-              s_remindArmed = false;
-              ESP_LOGI(TAG, "意图提醒挂起（目标[%d]）", gi + 1);
-            }
+            laapSnapMake("goals", true);   // P0-3：工作区写入点，先拍后写
+            memory.logGoalEvent("event", "【意图留痕】还在惦记：「" + utf8_cut(idea, 40) +
+                                             "」（" + utf8_cut(next, 40) + "）", idea);
+            mind.submitWorkspace("reminder", "惦记：「" + utf8_cut(idea, 30) + "」" +
+                                                 utf8_cut(next, 40), 0.50f);
+            s_remindSeq++;
+            s_lastRemindMs = nowMs;
+            s_remindArmed = false;
+            ESP_LOGI(TAG, "意图提醒留痕（目标[%d]，静默不出声）", gi + 1);
           }
         }
       }
