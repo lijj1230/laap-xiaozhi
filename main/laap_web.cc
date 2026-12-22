@@ -161,7 +161,7 @@ summary:hover{color:var(--fg)}
 <section class="card wide"><h2><span class="h-en">Episodes</span>记忆星图（对话 / 事件 / 看见）</h2>
  <div class="actions" style="margin-top:0"><button class="ghost mini" id="vbtn" onclick="toggleView()">列表</button><button class="ghost mini" onclick="loadChat()">刷新</button><span class="hint" id="gstat"></span></div>
  <div id="gwrap" style="display:block;position:relative">
-  <canvas id="net" style="width:100%;height:420px;display:block;cursor:grab;touch-action:none"></canvas>
+  <canvas id="net" style="width:100%;height:420px;display:block;cursor:grab;touch-action:pan-y"></canvas>
   <div class="hint" style="position:absolute;left:12px;bottom:10px;pointer-events:none">拖拽旋转 · 滚轮缩放 · 点节点看原文</div>
  </div>
  <div id="gsel" style="display:none;margin-top:10px;padding:10px 14px;border-left:2px solid var(--mist);background:rgba(139,164,189,.06);border-radius:0 10px 10px 0;font-size:13px;line-height:1.75"></div>
@@ -323,11 +323,12 @@ function buildNet(raw){
   n.vx=n.vy=n.vz=0;n.deg=0;n.px=0;n.py=0;n.pz=0;n.pd=1});
  const links=[],seen=new Set(),byG={};
  ns.forEach((n,k)=>{if(n.g)(byG[n.g]=byG[n.g]||[]).push(k)});
- for(const g in byG){const a=byG[g];for(let i=0;i<a.length-1;i++)if(seen.add(a[i]+'-'+a[i+1]))links.push([a[i],a[i+1],1])}
+ // Set.add 恒返回 Set（truthy）——去重必须用 has/add 两步，否则平行边重复入表
+ for(const g in byG){const a=byG[g];for(let i=0;i<a.length-1;i++){const k=a[i]+'-'+a[i+1];if(!seen.has(k)){seen.add(k);links.push([a[i],a[i+1],1])}}}
  const cand=[];
  for(let a=0;a<N;a++)for(let b=a+1;b<N;b++){const s=(covG(ns[a].gr,ns[b].gr)+covG(ns[b].gr,ns[a].gr))/2;if(s>=.3)cand.push([a,b,s])}
  cand.sort((p,q)=>q[2]-p[2]);
- for(const e of cand){if(links.length>=220)break;if(seen.add(e[0]+'-'+e[1]))links.push(e)}
+ for(const e of cand){if(links.length>=220)break;const k=e[0]+'-'+e[1];if(!seen.has(k)){seen.add(k);links.push(e)}}
  for(const e of links){ns[e[0]].deg++;ns[e[1]].deg++}
  NET.nodes=ns;NET.links=links;NET.sel=-1;
  $('gstat').textContent=N+' 节点 · '+links.length+' 连线（目标线 + 相似线）';
@@ -364,7 +365,7 @@ function draw(){
   const Y1=n.Y*cx-Z1*sx,Z2=n.Y*sx+Z1*cx;
   const per=360/(360+Z2);
   n.px=W/2+X1*per*sc;n.py=H/2+Y1*per*sc;n.pz=Z2;n.pd=per;
-  const ageF=maxT?Math.min(1,Math.max(0,(maxT-n.t)/604800)):0;
+  const ageF=(maxT&&n.t)?Math.min(1,Math.max(0,(maxT-n.t)/604800)):0;   // t=0=时钟未同步，按未知不压暗
   n.al=.55+.45*(1-ageF);
  }
  ctx.lineWidth=1;
@@ -807,7 +808,7 @@ static void web_task(void*) {
   }
   httpd_config_t conf = HTTPD_DEFAULT_CONFIG();
   conf.server_port = 8080;        // 80 留给配网模式（WifiConfigurationAp）
-  conf.max_uri_handlers = 14;
+  conf.max_uri_handlers = 16;     // 路由表 15 条——曾配 14，/api/ota 注册静默失败（2026-12-22 审查）
   conf.stack_size = 8192;
   conf.lru_purge_enable = true;
   if (httpd_start(&s_server, &conf) != ESP_OK) {
