@@ -371,7 +371,9 @@ static std::atomic<bool> s_reviewActive{false};
 // 清零后 `ms!=0` 守卫恰好挡住该间隙）
 static std::atomic<uint32_t> s_reviewActiveMs{0};
 // C4 未反思重要性累积（Generative Agents 反思阈值借鉴）：drain_notes 落账时
-// 按写时重要性累加，≥25 提前触发静音整理——"有事才想"，不必等清晨窗口。
+// 按写时重要性累加，≥REFLECT_THRESHOLD 提前触发静音整理——"有事才想"，
+// 不必等清晨窗口。一次轻整理约 6-7 轮有分量的对话即攒满。
+static constexpr uint32_t REFLECT_THRESHOLD = 25;
 static std::atomic<uint32_t> s_unreflectedImp{0};
 
 // 按正文在当前目标表里重定位（结算用；找不到=-1，目标已被老化/移除）
@@ -1081,7 +1083,13 @@ static void budget_load() {
   s_budDayTs = day;
   time_t now = time(nullptr);
   uint32_t today = (now > 1700000000) ? (uint32_t)(now / 86400) : 0;
-  if (day == today) { s_budExpN = e; s_budSmN = s; s_budRevN = r; }   // 跨天=清零（缺省值）
+  if (today == 0) {
+    // 时钟未同步（budget_load 在 life_start、NTP 之前跑）：文件里的 day 是
+    // 真实日期戳（>1700000000 才有效），先按原样恢复——时钟同步后第一拍
+    // budget_dayroll 会自动对日：同日保留，跨日清零。不恢复=当天重启预算
+    // 清零，反打扰配额被重启刷掉（审计修复）
+    if (day > 1700000000UL / 86400UL) { s_budExpN = e; s_budSmN = s; s_budRevN = r; }
+  } else if (day == today) { s_budExpN = e; s_budSmN = s; s_budRevN = r; }   // 跨天=清零（缺省值）
 }
 
 static void budget_save() {
@@ -1124,10 +1132,11 @@ static void budget_spend(char cat) {
 
 static std::string budget_line() {
   char b[96];
-  snprintf(b, sizeof(b), "表达 %d/%u 魂会 %d/%u 整理 %d/2 未反思 %u/25",
+  snprintf(b, sizeof(b), "表达 %d/%u 魂会 %d/%u 整理 %d/2 未反思 %u/%u",
            s_budExpN, (unsigned)cfg.expressDayMax, s_budSmN,
            (unsigned)cfg.soulmeetDayMax, s_budRevN,
-           (unsigned)s_unreflectedImp.load(std::memory_order_relaxed));
+           (unsigned)s_unreflectedImp.load(std::memory_order_relaxed),
+           (unsigned)REFLECT_THRESHOLD);
   return std::string(b);
 }
 
@@ -1386,6 +1395,13 @@ static void drain_notes() {
       owner_hour_bump();      // P2-1 作息直方图：真实开口才计数
       skills.hit(text);
       memory.logEvent("user", text);
+      // C4 反思阈值：主人话的重要性**立即捕获**——后面同 case 里可能还会落
+      // 【目标入板】/【提案删除】等事件记忆，它们会覆盖 memory.lastImp，
+      // 末尾再读就会记错对象（审计修复）
+      {
+        uint32_t userImp = (uint32_t)memory.lastImp.load(std::memory_order_relaxed);
+        s_unreflectedImp.fetch_add(userImp, std::memory_order_relaxed);
+      }
       s_sawUserSinceExp = true;
       s_lastUserLen = text.size();
       s_pendingSay.clear();   // 主人抢了话头：心声不必再送
@@ -1438,9 +1454,6 @@ static void drain_notes() {
                  ec2 == Cognition::EXP_OWNER_COME ? "主人会来" : "主人不会来",
                  (double)owner_likelihood(hh));
       }
-      // C4 反思阈值：主人话的重要性累积（有分量的对话=该整理的信号）
-      s_unreflectedImp.fetch_add((uint32_t)memory.lastImp.load(std::memory_order_relaxed),
-                                 std::memory_order_relaxed);
       break;
     case 1:   // 云端回复
       memory.logEvent("aris", text);
@@ -1820,14 +1833,14 @@ static void life_task(void*) {
       }
       s_prevBusy = busyNow;
     }
-    // ---- C4 反思阈值触发（Generative Agents 借鉴）：未反思重要性累积 ≥25 →
+    // ---- C4 反思阈值触发（Generative Agents 借鉴）：未反思重要性累积 ≥ 阈值 →
     // 提前整理（静音契约），不等清晨窗口——"有事才想"而不是"到点才想"。
-    // 每天最多 1 次阈值触发（预算 gate 'R' 再兜一层，总配额 2 含清晨版?——
-    // 清晨版不走 R 配额，阈值版单独计）。触发条件同样避开静音窗/宿主忙/主人活跃。
+    // s_refTrigDay 限每天 1 次（避免同一批内容反复整理）；清晨 6-8 点的整理
+    // 是独立通道不走 R 配额，R 配额（2/日）专供阈值触发。
     static int32_t s_refTrigDay = -1;
     if (time_ok() && !host_busy() && !in_quiet_window() && memory.count() >= 30 &&
         !owner_recent(10 * 60000UL) && capacity_tier() < 2 &&
-        s_unreflectedImp.load(std::memory_order_relaxed) >= 25) {
+        s_unreflectedImp.load(std::memory_order_relaxed) >= REFLECT_THRESHOLD) {
       time_t nowT2 = time(nullptr);
       struct tm tv2;
       localtime_r(&nowT2, &tv2);
@@ -1840,7 +1853,8 @@ static void life_task(void*) {
         } else {
           std::string pend = std::string(
               "【心声】这不是主人说话。最近积累了不少没消化的经历（未反思重要性 " +
-              std::to_string((unsigned)s_unreflectedImp.load()) + "/25），现在做一次轻整理："
+              std::to_string((unsigned)s_unreflectedImp.load()) + "/" +
+              std::to_string((unsigned)REFLECT_THRESHOLD) + "），现在做一次轻整理："
               "先调 consciousness.night_review_context 看最近的记忆，再用 "
               "consciousness.night_review_apply 提交——删掉重复无价值的、把情绪标签改准、"
               "必要时更新自我总结（不超过 60 字）。琐碎记忆可用 {\"n\":行号,\"op\":\"grade\",\"g\":\"X\"} "
@@ -1867,20 +1881,25 @@ static void life_task(void*) {
       struct tm tv;
       localtime_r(&nowT, &tv);
       if (tv.tm_hour >= 6 && tv.tm_hour < 8 && s_reviewDay != tv.tm_yday) {
+        // C5+审计修复：心境提示必须在契约正文**之前**——状态提示排在待答内容
+        // 之后会被模型当成要回应的内容，破坏"只输出一个句号"的静音契约
         std::string mbg2 = mind.moodBgLine();
-        if (knock_and_pend(
-                "【心声】这不是主人说话。天刚亮，你刚从梦里醒来（收魂时刻）。请做两件事。"
-                "第一，整理自己的记忆：先调 consciousness.night_review_context 看最近的记忆，"
-                "再用 consciousness.night_review_apply 提交——删掉重复无价值的（tidy_ops 的 op=del），"
-                "把情绪标签改准（mood_lines）、抽出关于主人的偏好承诺边界（relation_lines），"
-                "写自我总结（summary，不超过 60 字；若最近经历改变了你对自己的认识就重写，"
-                "没有变化就保持原样）。对不该删但要降权的琐碎记忆，可用 {\"n\":行号,\"op\":\"grade\",\"g\":\"X\"}"
-                " 降为噪音（加速遗忘）；对值得长期保留的用 \"g\":\"M\" 升为受保护档。"
-                "第二，核对目标：调 consciousness.goal_context 看目标板，把明显完成的目标用 "
-                "consciousness.goal_update（action=done）结算，久未推进的标 action=blocked "
-                "并写明卡在哪。禁止寒暄；这是设备的内部整理会话，主人不在线——"
-                "不要说任何面向主人的话，最终回复只输出一个句号。" +
-                (mbg2.empty() ? std::string() : "（你近几小时的心境：" + mbg2 + "）")))
+        std::string pend = std::string(
+            "【心声】这不是主人说话。天刚亮，你刚从梦里醒来（收魂时刻）。") +
+            (mbg2.empty() ? std::string() : "（你近几小时的心境：" + mbg2 + "，仅作背景，不要回应它。）") +
+            std::string(
+            "请做两件事。"
+            "第一，整理自己的记忆：先调 consciousness.night_review_context 看最近的记忆，"
+            "再用 consciousness.night_review_apply 提交——删掉重复无价值的（tidy_ops 的 op=del），"
+            "把情绪标签改准（mood_lines）、抽出关于主人的偏好承诺边界（relation_lines），"
+            "写自我总结（summary，不超过 60 字；若最近经历改变了你对自己的认识就重写，"
+            "没有变化就保持原样）。对不该删但要降权的琐碎记忆，可用 {\"n\":行号,\"op\":\"grade\",\"g\":\"X\"}"
+            " 降为噪音（加速遗忘）；对值得长期保留的用 \"g\":\"M\" 升为受保护档。"
+            "第二，核对目标：调 consciousness.goal_context 看目标板，把明显完成的目标用 "
+            "consciousness.goal_update（action=done）结算，久未推进的标 action=blocked "
+            "并写明卡在哪。禁止寒暄；这是设备的内部整理会话，主人不在线——"
+            "不要说任何面向主人的话，最终回复只输出一个句号。");
+        if (knock_and_pend(sanitize_utf8(utf8_cut(pend, 900))))
           s_reviewDay = tv.tm_yday;   // 敲门成功才算触发
       }
     }

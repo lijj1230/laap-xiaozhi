@@ -276,7 +276,7 @@ function renderInner(s){
   for(const t of s.thoughts)ts+=(ts?'<br>':'')+'· '+esc(t);
   h+='<div class="row blk"><span class="k">念头气泡</span><span class="v">'+ts+'</span></div>'}
  if(s.act_log&&s.act_log.length){let ls='';
-  for(const a of s.act_log)ls+=(ls?'<br>':'')+'<span style="color:'+(a.ok?'var(--sage)':'#8f8c84')+'">'+(a.ok?'✓':'✕')+'</span> 【'+esc(a.c)+'】'+esc(a.r);
+  for(const a of s.act_log)ls+=(ls?'<br>':'')+'<span style="color:'+(a.ok?'var(--sage)':'#8f8c84')+'">'+(a.ok?'✓':'✕')+'</span> 【'+esc(a.c)+'】'+esc(a.r)+(a.t&&+a.t>1700000000?' <span style="color:#8f8c84">· '+agoStr(+a.t)+'</span>':'');
   h+='<div class="row blk"><span class="k">行动日志</span><span class="v">'+ls+'</span></div>'}
  if(!h)h='<div class="hint">（暂无；自主行动发生后这里记录每个决策与原因）</div>';
  $('inner').innerHTML=h;

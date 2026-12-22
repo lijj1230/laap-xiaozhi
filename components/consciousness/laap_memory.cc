@@ -290,7 +290,16 @@ void MemorySystem::rewriteEpisodicByScore() {
     if (parse_x1(l) != 0) score *= 0.4f;
     recs.push_back({off, len, score, false});
   }
-  if (recs.size() <= (size_t)EP_MAX) { count_ = (uint32_t)recs.size(); heap_caps_free(all); return; }
+  if (recs.size() <= (size_t)EP_MAX) {
+    // C4 审计修复：早期返回也要按有效行口径更新 count_（含墓碑的物理行数
+    // 会把"已删除"的记忆算成活记忆，污染面板/整理门槛/淘汰触发）
+    size_t eff = 0;
+    for (auto& r : recs)
+      if (parse_x1(std::string(all + r.off, r.len)) == 0) eff++;
+    count_ = (uint32_t)eff;
+    heap_caps_free(all);
+    return;
+  }
   size_t drop = recs.size() - EP_MAX;
   for (size_t d = 0; d < drop; d++) {
     size_t worst = 0;
@@ -347,6 +356,7 @@ static uint8_t importance_of(const char* role, const std::string& text) {
   }
   if (text.find("【黑匣子】") != std::string::npos) imp = 5;
   else if (text.find("【进化提案】") != std::string::npos) imp = 5;   // PC 侧收割目标，永不低分
+  else if (text.find("【研究笔记】") != std::string::npos) imp = 4;   // C4：研究结论是核心资产，禁止噪音化（审计修复）
   else if (text.find("【目标推进】") != std::string::npos ||
            text.find("【目标空转】") != std::string::npos ||
            text.find("【目标入板】") != std::string::npos ||
@@ -1044,6 +1054,17 @@ void MemorySystem::applyTidyOps(const std::string& opsJson) {
     count_ = (uint32_t)keptEff;
     ESP_LOGI(TAG, "整理完成：墓碑 %d 条（本轮显式删 %d），改档 %d，有效剩 %d 条",
              tmb, cnt, graded, keptEff);
+    // C4 审计修复：墓碑行的清理依赖淘汰重写，而原触发条件只看有效行数——
+    // 低活跃期（有效行 < EP_MAX）墓碑会无限积压占盘。物理行数超限时立即重写，
+    // 墓碑（score×0.4）会被优先收走
+    if (keptAll > EP_MAX + 50) {
+      ESP_LOGI(TAG, "物理行数 %d 超限（含墓碑），触发淘汰重写", keptAll);
+      rewriteEpisodicByScore();
+    }
+    // C4 审计修复：墓碑化后同步工作环——RAM 里的最近 40 条若还留着已删除的
+    // 原文，任何工作环消费者（recentContext/未来路径）会把"已删除"记忆继续
+    // 喂给云端，直到重启才消失
+    reloadWork();
   } else {
     // 失败不再打成功账（审计 P2）：写入失败本轮变更未生效，只报警告不给统计
     ESP_LOGW(TAG, "晨间整理写入失败（盘满/内存），本轮未生效");

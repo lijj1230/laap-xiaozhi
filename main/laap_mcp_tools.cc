@@ -287,34 +287,45 @@ void laap_register_consciousness_tools() {
                 "Adjust the life's liveliness rhythm at runtime; persisted to NVS (survives "
                 "reboots). Every parameter is optional — omit it (or pass -1) to keep the "
                 "current value. express_cd_min: minimum minutes between spontaneous expressions "
-                "(0-240, 0 = no cooldown). idle_silence_min: quiet minutes before it may start "
-                "a silent introspection cycle (0-1440) — introspection never speaks aloud, it "
-                "only records thoughts internally. idle_every_min: minutes between "
-                "introspection cycles (0-1440, 0 = introspection off). quiet_start / "
-                "quiet_end: quiet hours 0-23 when it never speaks on its own, e.g. 23 and 6. "
-                "screen_off_min: minutes of inactivity before the screen turns off (0-240, "
-                "0 = never). Use when the user says it talks too much or too little, or wants "
-                "a different bedtime. Current values are in get_status under rhythm.",
+                "(0-240, 0 = no cooldown). express_day_max: max spontaneous remarks per day "
+                "(0-20, 0 = unlimited; anti-disturbance budget). soulmeet_day_max: max soul "
+                "sessions (goal work) per day (0-20, 0 = unlimited). idle_silence_min: quiet "
+                "minutes before it may start a silent introspection cycle (0-1440) — "
+                "introspection never speaks aloud, it only records thoughts internally. "
+                "idle_every_min: minutes between introspection cycles (0-1440, 0 = "
+                "introspection off). quiet_start / quiet_end: quiet hours 0-23 when it never "
+                "speaks on its own, e.g. 23 and 6. screen_off_min: minutes of inactivity "
+                "before the screen turns off (0-240, 0 = never). Use when the user says it "
+                "talks too much or too little, or wants a different bedtime. Current values "
+                "are in get_status under rhythm and budget.",
                 PropertyList({Property("express_cd_min", kPropertyTypeInteger, -1, -1, 240),
+                              Property("express_day_max", kPropertyTypeInteger, -1, -1, 20),
+                              Property("soulmeet_day_max", kPropertyTypeInteger, -1, -1, 20),
                               Property("idle_silence_min", kPropertyTypeInteger, -1, -1, 1440),
                               Property("idle_every_min", kPropertyTypeInteger, -1, -1, 1440),
                               Property("quiet_start", kPropertyTypeInteger, -1, -1, 23),
                               Property("quiet_end", kPropertyTypeInteger, -1, -1, 23),
                               Property("screen_off_min", kPropertyTypeInteger, -1, -1, 240)}),
                 [](const PropertyList& properties) -> ReturnValue {
+                    // 统一走 cfg_set_field（写写互斥 + clamp + 合法键校验）——laap_config.h
+                    // 的写方契约：MCP tune 与 Web /api/config 两个写方都不得内联赋值
                     auto get = [&](const char* k) { return properties[k].value<int>(); };
-                    if (get("express_cd_min") >= 0) laap::cfg.expressCdMin = (uint32_t)get("express_cd_min");
-                    if (get("idle_silence_min") >= 0) laap::cfg.idleSilenceMin = (uint32_t)get("idle_silence_min");
-                    if (get("idle_every_min") >= 0) laap::cfg.idleEveryMin = (uint32_t)get("idle_every_min");
-                    if (get("quiet_start") >= 0) laap::cfg.quietStart = get("quiet_start");
-                    if (get("quiet_end") >= 0) laap::cfg.quietEnd = get("quiet_end");
-                    if (get("screen_off_min") >= 0) laap::cfg.screenOffMin = (uint32_t)get("screen_off_min");
+                    if (get("express_cd_min") >= 0) laap::cfg_set_field("express_cd_min", get("express_cd_min"));
+                    if (get("express_day_max") >= 0) laap::cfg_set_field("express_day_max", get("express_day_max"));
+                    if (get("soulmeet_day_max") >= 0) laap::cfg_set_field("soulmeet_day_max", get("soulmeet_day_max"));
+                    if (get("idle_silence_min") >= 0) laap::cfg_set_field("idle_silence_min", get("idle_silence_min"));
+                    if (get("idle_every_min") >= 0) laap::cfg_set_field("idle_every_min", get("idle_every_min"));
+                    if (get("quiet_start") >= 0) laap::cfg_set_field("quiet_start", get("quiet_start"));
+                    if (get("quiet_end") >= 0) laap::cfg_set_field("quiet_end", get("quiet_end"));
+                    if (get("screen_off_min") >= 0) laap::cfg_set_field("screen_off_min", get("screen_off_min"));
                     bool ok = laap::cfg.save();
-                    char buf[160];
+                    char buf[192];
                     snprintf(buf, sizeof(buf),
-                             "%s 表达冷却%um 内省%u-%um 静音%d-%d点 息屏%um",
+                             "%s 表达冷却%um 日报%u 魂会%u/日 内省%u-%um 静音%d-%d点 息屏%um",
                              ok ? "已调整：" : "已调整（NVS 写失败，重启还原）：",
                              (unsigned)laap::cfg.expressCdMin,
+                             (unsigned)laap::cfg.expressDayMax,
+                             (unsigned)laap::cfg.soulmeetDayMax,
                              (unsigned)laap::cfg.idleSilenceMin,
                              (unsigned)laap::cfg.idleEveryMin,
                              laap::cfg.quietStart, laap::cfg.quietEnd,
