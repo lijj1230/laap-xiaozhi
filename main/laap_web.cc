@@ -31,6 +31,7 @@
 
 #include "application.h"
 #include "wifi_manager.h"
+#include "board.h"          // 音量控件：Board::GetAudioCodec()
 
 #define TAG "laap_web"
 
@@ -41,100 +42,123 @@ static const char* PAGE_HTML = R"HTML(<!doctype html><html lang="zh"><head><meta
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>灵台 · 观心之台</title><style>
 :root{
- --bg:#141519;--card:#1e2128;--card2:#242833;
- --line:rgba(232,228,218,.09);--line2:rgba(232,228,218,.16);
- --fg:#e6e3db;--dim:#98958c;--faint:#716e66;
- --sage:#96b0a1;--mist:#8ba4bd;--rose:#c09d99;--gold:#c8b28b;--lilac:#a89fc7;
+ --bg:#121317;--card:#1a1c23;--card2:#21242d;
+ --line:rgba(231,228,220,.07);--line2:rgba(231,228,220,.14);
+ --fg:#e8e5dd;--dim:#9b9890;--faint:#6f6c64;
+ --blue:#8ba4bd;--gold:#c8b28b;--rose:#c09d99;--sage:#96b0a1;--lilac:#a89fc7;--mist:#8ba4bd;
  --serif:system-ui,-apple-system,"Segoe UI","PingFang SC","HarmonyOS Sans SC","MiSans","Microsoft YaHei",sans-serif;
 }
 *{box-sizing:border-box}
 html{-webkit-text-size-adjust:100%}
-body{margin:0;color:var(--fg);background:radial-gradient(1100px 640px at 72% -8%,#1e212a 0%,#141519 58%) fixed;
- font:14px/1.6 system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif}
-.wrap{max-width:1060px;margin:0 auto;padding:34px 20px 64px}
-::selection{background:rgba(139,164,189,.28)}
-::-webkit-scrollbar{width:8px;height:8px}
-::-webkit-scrollbar-thumb{background:#2e313a;border-radius:4px}
+body{margin:0;color:var(--fg);font:14px/1.65 var(--serif);
+ background:radial-gradient(900px 520px at 78% -12%,#1c2029 0%,#121317 55%) fixed}
+.wrap{max-width:1080px;margin:0 auto;padding:28px 18px 60px}
+::selection{background:rgba(139,164,189,.25)}
+::-webkit-scrollbar{width:9px;height:9px}
+::-webkit-scrollbar-thumb{background:#2c2f38;border-radius:5px;border:2px solid transparent;background-clip:content-box}
 ::-webkit-scrollbar-track{background:transparent}
 
-header{display:flex;align-items:flex-end;justify-content:space-between;gap:14px;flex-wrap:wrap;margin-bottom:28px}
-.brand .en{font-size:10px;letter-spacing:.46em;color:var(--faint);text-transform:uppercase;margin-bottom:8px}
-.brand h1{font:600 30px/1.15 var(--serif);margin:0;letter-spacing:.34em;color:var(--fg)}
-.brand .zh-sub{font-size:12px;color:var(--dim);margin-top:7px;letter-spacing:.14em}
-.conn{text-align:right;font-size:12.5px;color:var(--dim);line-height:1.9;padding-bottom:3px}
+/* ---- 头部：横排窄距，长英文串隐藏（窄屏显示不全的源头） ---- */
+header{display:flex;align-items:flex-end;justify-content:space-between;gap:14px;flex-wrap:wrap;
+ padding-bottom:16px;margin-bottom:18px;border-bottom:1px solid var(--line)}
+.brand .en{position:absolute;left:-9999px;top:0}
+.brand h1{display:inline-block;font:600 26px/1.1 var(--serif);margin:0 14px 0 0;letter-spacing:.16em;color:var(--fg);vertical-align:baseline}
+.brand .zh-sub{display:inline-block;font-size:12.5px;color:var(--dim);letter-spacing:.08em}
+.conn{text-align:right;font-size:12.5px;color:var(--dim);line-height:1.8;padding-bottom:2px}
 .conn b{color:var(--fg);font-weight:500;font-variant-numeric:tabular-nums}
-.lamp{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:8px;vertical-align:1px;background:#565349;animation:breathe 2.6s ease-in-out infinite}
-@keyframes breathe{0%,100%{opacity:.3}50%{opacity:1}}
+.lamp{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:7px;vertical-align:1px;background:#565349;animation:breathe 2.6s ease-in-out infinite}
+@keyframes breathe{0%,100%{opacity:.35}50%{opacity:1}}
 
-.grid{display:grid;grid-template-columns:1fr;gap:14px}
-@media(min-width:900px){.grid{grid-template-columns:1fr 1fr}.wide{grid-column:1/-1}}
-.card{background:linear-gradient(180deg,var(--card2),var(--card));border:1px solid var(--line);border-radius:16px;
- padding:18px 20px 16px;animation:rise .4s ease both}
+/* ---- 网格与卡片 ---- */
+.grid{display:grid;grid-template-columns:1fr;gap:13px}
+@media(min-width:920px){.grid{grid-template-columns:1fr 1fr}.wide{grid-column:1/-1}}
+.card{background:linear-gradient(180deg,var(--card2),var(--card));border:1px solid var(--line);
+ border-radius:14px;padding:17px 19px 15px;box-shadow:inset 0 1px 0 rgba(255,255,255,.025);animation:rise .35s ease both}
 .card:hover{border-color:var(--line2)}
-@keyframes rise{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
-h2{display:flex;align-items:baseline;gap:10px;margin:0 0 14px;font-size:13px;font-weight:600;color:var(--dim);letter-spacing:.2em}
-h2 .h-en{font-size:9.5px;letter-spacing:.3em;color:var(--faint);font-weight:500;text-transform:uppercase}
+@keyframes rise{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:none}}
 
-.hero{display:flex;gap:26px;align-items:stretch}
-.hero-l{flex:0 0 200px;border-right:1px solid var(--line);padding-right:24px;display:flex;flex-direction:column;justify-content:center}
-.hero-mood{display:flex;align-items:center;gap:13px}
-.mdot{width:11px;height:11px;border-radius:50%;background:var(--sage);flex:none;box-shadow:0 0 10px rgba(150,176,161,.35)}
-.huge{font:600 36px/1.25 var(--serif);letter-spacing:.12em}
-.hero-goal{font-size:12.5px;color:var(--dim);margin-top:12px;line-height:1.75}
+/* 卡片标题：双色锚点 + 中文题 + 英文角标（窄屏隐藏） */
+h2{display:flex;align-items:center;gap:9px;margin:0 0 13px;font-size:14px;font-weight:600;color:var(--fg);letter-spacing:.05em}
+h2::before{content:"";width:3px;height:13px;border-radius:2px;flex:none;
+ background:linear-gradient(180deg,var(--gold),var(--blue))}
+h2 .h-en{margin-left:auto;font-size:9px;letter-spacing:.2em;color:var(--faint);font-weight:500;text-transform:uppercase}
+@media(max-width:680px){h2 .h-en{display:none}}
+
+.hero{display:flex;gap:24px;align-items:stretch}
+.hero-l{flex:0 0 205px;border-right:1px solid var(--line);padding-right:22px;display:flex;flex-direction:column;justify-content:center;gap:12px}
+.hero-mood{display:flex;align-items:center;gap:12px}
+.mdot{width:10px;height:10px;border-radius:50%;background:var(--sage);flex:none;box-shadow:0 0 12px rgba(150,176,161,.4)}
+.huge{font:600 38px/1.2 var(--serif);letter-spacing:.1em;color:var(--fg)}
+.hero-goal{font-size:12.5px;color:var(--dim);line-height:1.7}
 .hero-goal b{color:var(--fg);font-weight:500}
 .hero-r{flex:1;min-width:0}
-@media(max-width:660px){.hero{flex-direction:column;gap:14px}.hero-l{flex:none;border-right:0;border-bottom:1px solid var(--line);padding:0 0 14px}}
+@media(max-width:680px){.hero{flex-direction:column;gap:13px}.hero-l{flex:none;border-right:0;border-bottom:1px solid var(--line);padding:0 0 13px}}
 
-.pills{display:flex;flex-wrap:wrap;gap:7px;margin-bottom:12px}
-.pill{background:rgba(232,228,218,.04);border:1px solid var(--line);border-radius:9px;padding:3px 11px;font-size:12.5px;color:var(--faint)}
-.pill b{color:var(--fg);font-weight:600;font-variant-numeric:tabular-nums;margin-left:5px}
+.pills{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:11px}
+.pill{background:rgba(231,228,220,.035);border:1px solid var(--line);border-radius:8px;padding:3px 10px;font-size:12px;color:var(--faint)}
+.pill b{color:var(--gold);font-weight:600;font-variant-numeric:tabular-nums;margin-left:5px}
 
-.row{display:flex;justify-content:space-between;gap:12px;padding:6px 0;border-bottom:1px dashed rgba(232,228,218,.055);font-size:13px}
+.row{display:flex;justify-content:space-between;gap:12px;padding:6px 0;border-bottom:1px dashed rgba(231,228,220,.05);font-size:13px}
 .row:last-child{border:none}
-.row .k{color:var(--faint);white-space:nowrap;letter-spacing:.05em}
+.row .k{color:var(--faint);white-space:nowrap}
 .row .v{text-align:right;font-variant-numeric:tabular-nums;word-break:break-all;color:#cfccc3}
 .row.blk{display:block}.row.blk .v{text-align:left;margin-top:3px;line-height:1.7}
 
-.meter{display:grid;grid-template-columns:82px 1fr 56px;align-items:center;gap:11px;padding:5px 0;font-size:12.5px}
-.meter .l{color:var(--dim);letter-spacing:.04em}
-.meter .l small{display:block;font-size:8.5px;letter-spacing:.2em;color:var(--faint)}
-.meter .n{text-align:right;font-variant-numeric:tabular-nums;color:#c6c3ba}
-.bar{background:rgba(232,228,218,.06);border-radius:4px;height:5px;overflow:hidden}
-.bar>i{display:block;height:100%;border-radius:4px;transition:width .6s ease}
+.meter{display:grid;grid-template-columns:minmax(56px,88px) 1fr 50px;align-items:center;gap:10px;padding:5px 0;font-size:12.5px}
+.meter .l{color:var(--dim)}
+.meter .l small{display:block;font-size:8px;letter-spacing:.14em;color:var(--faint)}
+.meter .n{text-align:right;font-variant-numeric:tabular-nums;color:#c8c5bc}
+.bar{background:rgba(231,228,220,.06);border-radius:3px;height:6px;overflow:hidden}
+.bar>i{display:block;height:100%;border-radius:3px;transition:width .6s ease}
 
-.self-head{display:flex;gap:30px;margin-bottom:14px;flex-wrap:wrap}
-.self-stat .n{font:600 23px/1.3 var(--serif);color:var(--fg);font-variant-numeric:tabular-nums;letter-spacing:.04em}
-.self-stat .t{font-size:9.5px;color:var(--faint);letter-spacing:.24em;margin-top:3px;text-transform:uppercase}
+.self-head{display:flex;gap:28px;margin-bottom:13px;flex-wrap:wrap}
+.self-stat .n{font:600 24px/1.3 var(--serif);color:var(--fg);font-variant-numeric:tabular-nums}
+.self-stat .t{font-size:9px;color:var(--faint);letter-spacing:.2em;margin-top:2px;text-transform:uppercase}
 
 .actions{display:flex;gap:8px;align-items:center;margin-top:12px;flex-wrap:wrap}
-button{background:var(--mist);border:0;color:#15171c;font-weight:600;border-radius:10px;padding:8px 16px;font-size:13px;cursor:pointer;letter-spacing:.06em;transition:filter .15s}
-button:hover{filter:brightness(1.15)}
+button{background:var(--blue);border:0;color:#14171d;font-weight:600;border-radius:9px;padding:8px 16px;font-size:13px;cursor:pointer;transition:filter .15s}
+button:hover{filter:brightness(1.14)}
 button.ghost{background:transparent;border:1px solid var(--line2);color:var(--fg)}
-button.ghost:hover{border-color:rgba(232,228,218,.32);filter:none}
+button.ghost:hover{border-color:rgba(231,228,220,.3);filter:none}
 button.mini{padding:5px 11px;font-size:12px;border-radius:8px}
-input,textarea{background:rgba(10,11,14,.55);border:1px solid var(--line);color:var(--fg);border-radius:10px;padding:8px 12px;font-size:13px;min-width:0;font-family:inherit}
+input,textarea{background:rgba(10,11,14,.55);border:1px solid var(--line);color:var(--fg);border-radius:9px;padding:8px 12px;font-size:13px;min-width:0;font-family:inherit}
 input:focus,textarea:focus{outline:none;border-color:rgba(139,164,189,.5)}
 textarea{width:100%;resize:vertical;line-height:1.65}
 .cfg{display:grid;grid-template-columns:1fr 1fr;gap:9px 18px}
+@media(max-width:560px){.cfg{grid-template-columns:1fr}}
 .cfg label{display:flex;justify-content:space-between;align-items:center;gap:8px;color:var(--dim);font-size:12.5px}
 .cfg input{width:78px;text-align:right;font-variant-numeric:tabular-nums}
 pre{white-space:pre-wrap;word-break:break-all;font:12.5px/1.7 ui-monospace,Consolas,"Courier New",monospace;max-height:320px;overflow:auto;margin:8px 0 0;color:#c3c0b7}
-details{margin-top:13px;border-top:1px dashed rgba(232,228,218,.08);padding-top:11px}
-summary{cursor:pointer;font-size:12.5px;color:var(--dim);letter-spacing:.06em}
+details{margin-top:13px;border-top:1px dashed rgba(231,228,220,.08);padding-top:11px}
+summary{cursor:pointer;font-size:12.5px;color:var(--dim)}
 summary:hover{color:var(--fg)}
 .hint{font-size:11.5px;color:var(--faint);line-height:1.75}
 .ok{color:var(--sage);font-size:12.5px}
 .props{margin-top:10px;padding:10px 15px;border-left:2px solid var(--gold);background:rgba(200,178,139,.05);border-radius:0 10px 10px 0;font-size:13px;line-height:1.7}
 .props.dim{border-left-color:var(--line2);background:none;color:var(--faint)}
+/* ---- 人性化：触控目标 ≥36px、锚点滚动余量、按压反馈 ---- */
+.card{scroll-margin-top:14px}
+button{padding:10px 18px}
+button.mini{padding:7px 14px}
+button:active{filter:brightness(.88);transform:translateY(1px)}
+input,textarea{padding:9px 12px}
+input[type=range]{padding:0}
 </style></head><body><div class="wrap">
 <header>
  <div class="brand"><div class="en">LingTai · Inner Observatory</div><h1>灵台</h1>
  <div class="zh-sub">观心之台 —— 小智内在状态一览</div></div>
- <div class="conn"><span class="lamp" id="lamp"></span><b id="c_ip">—</b><br><span id="c_meta"></span></div>
+ <div class="conn"><span class="lamp" id="lamp"></span><b id="c_ip">—</b><br><span id="c_meta"></span>
+  <div style="margin-top:7px;display:flex;align-items:center;gap:8px;justify-content:flex-end">
+   <span style="font-size:11.5px;color:var(--faint)">音量</span>
+   <input type="range" id="vol" min="0" max="100" value="50" style="width:110px;accent-color:var(--blue);padding:0">
+   <b id="volv" style="min-width:26px;text-align:right">—</b>
+  </div></div>
 </header>
+<div id="offline" style="display:none;position:fixed;top:0;left:0;right:0;z-index:9;text-align:center;padding:7px 10px;background:rgba(192,157,153,.15);color:var(--rose);font-size:12.5px;border-bottom:1px solid rgba(192,157,153,.3)">设备连接失败——当前显示的数据可能已过期</div>
+<nav class="navchips" id="navchips" style="display:flex;gap:7px;flex-wrap:wrap;margin-bottom:15px"></nav>
 <div class="grid">
 
-<section class="card wide"><h2><span class="h-en">Present</span>此刻</h2>
+<section class="card wide" id="nav-now"><h2><span class="h-en">Present</span>此刻</h2>
  <div class="hero">
   <div class="hero-l"><div class="hero-mood"><span class="mdot" id="m_dot"></span><span class="huge" id="m_huge">—</span></div>
   <div class="hero-goal">起念 · <b id="m_goal">—</b></div></div>
@@ -149,20 +173,20 @@ summary:hover{color:var(--fg)}
  <div class="hint" style="margin-top:8px">反打扰预算：每天主动开口/魂会/提前整理各有限额，用完自动安静；行动日志记录每个自主决策与原因（为什么说了、为什么没说）。念头气泡=心里掠过但没说出口的事。</div></section>
 <section class="card"><h2><span class="h-en">System</span>系统内存</h2><div id="heap"></div></section>
 <section class="card"><h2><span class="h-en">Tempo</span>节律与内务</h2><div id="rhythm"></div></section>
-<section class="card"><h2><span class="h-en">Tuning</span>节奏配置（NVS · 与语音调参同源）</h2>
+<section class="card" id="nav-cfg"><h2><span class="h-en">Tuning</span>节奏配置（NVS · 与语音调参同源）</h2>
  <div class="cfg" id="cfg"></div>
  <div class="actions"><button onclick="saveCfg()">保存</button><span id="cfgmsg" class="ok"></span></div></section>
 
-<section class="card wide"><h2><span class="h-en">Probe</span>探查</h2>
+<section class="card wide" id="nav-probe"><h2><span class="h-en">Probe</span>探查</h2>
  <div class="actions" style="margin-top:0"><input id="q" placeholder="关键词…" style="flex:1;min-width:180px"><button onclick="doSearch()">搜记忆</button><button class="ghost" onclick="doWebSearch()">搜网络（设备）</button><button class="ghost" onclick="doPaperSearch()">搜论文（设备）</button></div>
  <pre id="mres"></pre></section>
 
-<section class="card wide"><h2><span class="h-en">Aspiration</span>目标板与提案</h2>
+<section class="card wide" id="nav-goal"><h2><span class="h-en">Aspiration</span>目标板与提案</h2>
  <pre id="board" style="max-height:none;font-family:inherit;font-size:13px;color:#cfccc3"></pre>
  <div id="props"></div>
  <div class="actions"><button onclick="acceptProp()">接受最新提案</button><button class="ghost" onclick="dropProp()">删最新提案</button><button class="ghost" onclick="clearProps()">清空全部提案</button><span id="propmsg" class="ok"></span></div></section>
 
-<section class="card wide"><h2><span class="h-en">Episodes</span>记忆星图（对话 / 事件 / 看见）</h2>
+<section class="card wide" id="nav-episodes"><h2><span class="h-en">Episodes</span>记忆星图（对话 / 事件 / 看见）</h2>
  <div class="actions" style="margin-top:0"><button class="ghost mini" id="vbtn" onclick="toggleView()">列表</button><button class="ghost mini" onclick="loadChat()">刷新</button><span class="hint" id="gstat"></span></div>
  <div id="gwrap" style="display:block;position:relative">
   <canvas id="net" style="width:100%;height:420px;display:block;cursor:grab;touch-action:pan-y"></canvas>
@@ -171,7 +195,7 @@ summary:hover{color:var(--fg)}
  <div id="gsel" style="display:none;margin-top:10px;padding:10px 14px;border-left:2px solid var(--mist);background:rgba(139,164,189,.06);border-radius:0 10px 10px 0;font-size:13px;line-height:1.75"></div>
  <pre id="chat" style="display:none"></pre></section>
 
-<section class="card wide"><h2><span class="h-en">Lore</span>技能 · 规则</h2>
+<section class="card wide" id="nav-lore"><h2><span class="h-en">Lore</span>技能 · 规则</h2>
  <div class="actions" style="margin-top:0"><button class="ghost mini" onclick="loadPrompt()">刷新</button></div>
  <pre id="prompt" style="max-height:200px"></pre>
  <details><summary>直写规则 / 技能（语音训练被截断时的兜底通道）</summary>
@@ -195,8 +219,8 @@ summary:hover{color:var(--fg)}
    </div>
   </details></section>
 
-<section class="card"><h2><span class="h-en">Firmware</span>固件更新</h2>
- <div class="actions" style="margin-top:0"><input id="fwfile" type="file" accept=".bin" style="flex:1"><button onclick="upOta()">上传并刷写</button></div>
+<section class="card" id="nav-fw"><h2><span class="h-en">Firmware</span>固件更新</h2>
+ <div class="actions" style="margin-top:0"><input id="fwfile" type="file" accept=".bin" style="flex:1"><button onclick="upOta()">上传并刷写</button><button class="ghost" onclick="rebootDev()">重启设备</button></div>
  <div id="otamsg" class="ok" style="margin-top:8px"></div>
  <div class="hint" style="margin-top:6px">选 .bin → 流式写入备用分区 → 镜像校验通过才切分区并重启；失败不影响当前固件。手机浏览器即可完成，无需电脑。</div></section>
 
@@ -305,7 +329,16 @@ function renderHeap(s){
  h+=row('碎片度（最大块/空闲）',fi?Math.round(lg/fi*100)+'%':'—');
  $('heap').innerHTML=h;
 }
-async function poll(){try{const s=JSON.parse(await j('/api/status'));renderStatus(s);renderInner(s);renderHeap(s)}catch(e){$('lamp').style.background='#565349'}}
+async function poll(){try{const s=JSON.parse(await j('/api/status'));renderStatus(s);renderInner(s);renderHeap(s);$('offline').style.display='none'}catch(e){$('lamp').style.background='#565349';$('offline').style.display='block'}}
+
+/* ---- 人性化操作层：快速导航 / 音量 / 远程重启 ---- */
+const NAV=[['nav-now','此刻'],['nav-goal','目标'],['nav-probe','探查'],['nav-episodes','记忆'],['nav-lore','技能'],['nav-cfg','配置'],['nav-fw','固件/重启']];
+$('navchips').innerHTML=NAV.map(function(n){return '<button class="ghost mini" onclick="goNav(\''+n[0]+'\')">'+n[1]+'</button>'}).join('');
+function goNav(id){document.getElementById(id).scrollIntoView({behavior:'smooth',block:'start'})}
+async function loadVol(){try{const v=JSON.parse(await j('/api/volume'));if(v.ok){$('vol').value=v.volume;$('volv').textContent=v.volume}}catch(e){}}
+function volPost(){j('/api/volume',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'volume='+$('vol').value}).then(function(r){return r.json()}).then(function(v){if(v.ok)$('volv').textContent=v.volume}).catch(function(){})}
+async function rebootDev(){if(!confirm('重启设备？语音与面板将中断约 20 秒。'))return;
+ $('otamsg').textContent='重启中…约 20 秒后自动恢复';try{await j('/api/reboot',{method:'POST'})}catch(e){}}
 async function loadCfg(){try{const c=JSON.parse(await j('/api/config'));let h='';
  for(const[k,lab]of[['express_cd_min','表达冷却（分）'],['express_day_max','每日主动搭话上限'],['soulmeet_day_max','每日魂会上限'],['idle_silence_min','内省静默（分）'],['idle_every_min','内省间隔（分）'],['quiet_start','静音窗起（时）'],['quiet_end','静音窗止（时）'],['screen_off_min','息屏（分）']])
   h+='<label>'+lab+'<input id="c_'+k+'" type="number" value="'+c[k]+'"></label>';
@@ -482,7 +515,9 @@ async function postRules(){const t=$('rtext').value;if(!t.trim()){$('rmsg').text
 async function postSkills(){const t=$('stext').value;if(!t.trim()){$('smsg').textContent='先填技能文本';return}
  try{const r=JSON.parse(await j('/api/skills',{method:'POST',headers:{'Content-Type':'text/plain'},body:t}));
  $('smsg').textContent='已教 '+r.taught+' 条';if(r.taught>0){$('stext').value='';loadPrompt()}}catch(e){$('smsg').textContent='失败'}}
-poll();loadCfg();loadChat();loadPrompt();loadSnaps();loadTokState();setInterval(poll,5000);
+poll();loadCfg();loadChat();loadPrompt();loadSnaps();loadTokState();loadVol();setInterval(poll,5000);
+$('vol').addEventListener('input',function(){$('volv').textContent=$('vol').value});
+$('vol').addEventListener('change',volPost);
 </script></body></html>)HTML";
 
 // ---------------- 工具 ----------------
@@ -953,6 +988,40 @@ static esp_err_t h_ota_post(httpd_req_t* req) {
 }
 
 // ---------------- 启动（等 WiFi 拿到 IP 后开服） ----------------
+// 音量（GET 读当前值；POST 设定 0..100）——人性化：手机面板直接调音量，
+// 不用喊"把音量调小"。写走 Application::Schedule 到主循环执行（AudioCodec
+// 寄存器操作的线程契约与上游 MCP audio_speaker 工具一致）
+static esp_err_t h_volume(httpd_req_t* req) {
+  auto codec = Board::GetInstance().GetAudioCodec();
+  if (codec == nullptr) return send_json(req, "{\"ok\":false,\"msg\":\"音频编解码器不可用\"}");
+  if (req->method == HTTP_GET) {
+    char buf[40];
+    snprintf(buf, sizeof(buf), "{\"ok\":true,\"volume\":%d}", codec->output_volume());
+    return send_json(req, std::string(buf));
+  }
+  char v[12] = {0};
+  if (!url_get(req, "volume", v, sizeof(v)))
+    return send_json(req, "{\"ok\":false,\"msg\":\"缺少 volume 参数\"}");
+  int vol = atoi(v);
+  if (vol < 0) vol = 0;
+  if (vol > 100) vol = 100;
+  int target = vol;
+  Application::GetInstance().Schedule([&codec, target]() { codec->SetOutputVolume(target); });
+  char buf[40];
+  snprintf(buf, sizeof(buf), "{\"ok\":true,\"volume\":%d}", target);
+  return send_json(req, std::string(buf));
+}
+
+// 重启设备（面板远程重启；回响应后 300ms 再动手，让响应先出门）
+static esp_err_t h_reboot(httpd_req_t* req) {
+  if (req->method != HTTP_POST) return httpd_resp_send_err(req, HTTPD_405_METHOD_NOT_ALLOWED, "POST only");
+  ESP_LOGW(TAG, "面板请求重启设备");
+  send_json(req, "{\"ok\":true,\"msg\":\"设备正在重启，约 20 秒后恢复\"}");
+  vTaskDelay(pdMS_TO_TICKS(300));
+  esp_restart();
+  return ESP_OK;
+}
+
 static void web_task(void*) {
   for (;;) {
     if (!WifiManager::GetInstance().GetIpAddress().empty()) break;
@@ -960,8 +1029,8 @@ static void web_task(void*) {
   }
   httpd_config_t conf = HTTPD_DEFAULT_CONFIG();
   conf.server_port = 8080;        // 80 留给配网模式（WifiConfigurationAp）
-  conf.max_uri_handlers = 19;     // 路由表 17 条 + 余量——曾配 14 静默丢 /api/ota（P0 教训），
-                                  // 2026-12-22 v2.9.0 新增 skill_props/ins_token×2；加路由先核此数
+  conf.max_uri_handlers = 21;     // 路由表 20 条 + 余量 1——曾配 14 静默丢 /api/ota（P0 教训），
+                                  // 2026-12-23 v2.9.3 新增 volume×2/reboot；加路由先核此数
   conf.stack_size = 12288;   // OTA 流式写 + TLS 深调用路径余量（8192 曾贴顶，审计 P2）
   conf.lru_purge_enable = true;
   if (httpd_start(&s_server, &conf) != ESP_OK) {
@@ -988,6 +1057,9 @@ static void web_task(void*) {
       {.uri = "/api/snapshots", .method = HTTP_GET, .handler = h_snapshots},
       {.uri = "/api/snapshots", .method = HTTP_POST, .handler = h_snapshots},
       {.uri = "/api/ota", .method = HTTP_POST, .handler = h_ota_post},
+      {.uri = "/api/volume", .method = HTTP_GET, .handler = h_volume},
+      {.uri = "/api/volume", .method = HTTP_POST, .handler = h_volume},
+      {.uri = "/api/reboot", .method = HTTP_POST, .handler = h_reboot},
   };
   for (auto& r : routes) httpd_register_uri_handler(s_server, &r);
   ESP_LOGI(TAG, "LAAP 面板就绪：http://%s:8080",
