@@ -368,9 +368,16 @@ McpTool* McpServer::AddUserOnlyTool(const std::string& name, const std::string& 
 // 不排队（云端串行调用，2 深度足够）。
 void McpServer::EnsureToolWorker() {
     if (tool_worker_queue_ != nullptr) return;
-    tool_worker_queue_ = xQueueCreate(2, sizeof(ToolWorkItem));
+    // 队列存 ToolWorkItem*（堆指针）：FreeRTOS 队列按字节拷贝，直接放含
+    // vector/string 的 C++ 对象=浅拷贝共享堆成员，原对象析构后队列里的副本
+    // 变悬垂指针——实测 web_search 属性表损坏 abort 崩机（2026-12-23）
+    tool_worker_queue_ = xQueueCreate(2, sizeof(ToolWorkItem*));
     if (tool_worker_queue_ == nullptr) return;
-    if (xTaskCreate(ToolWorkerEntry, "mcp_worker", 8192, this, 1, nullptr) != pdPASS) {
+    // 栈 16KB：worker 任务要跑 esp_http_client+mbedtls TLS（握手在调用者栈上，
+    // 典型吃 5-6KB）；8KB 版本在 upload_insight 的 POST（1.4KB body 写入+栈上
+    // b64/resp 缓冲叠加）实测栈溢出 panic——"推进目标"触发魂会上传提案即崩溃
+    //（2026-12-23 用户现场，web_search GET 小写入是临界幸存者）
+    if (xTaskCreate(ToolWorkerEntry, "mcp_worker", 16384, this, 1, nullptr) != pdPASS) {
         vQueueDelete(tool_worker_queue_);
         tool_worker_queue_ = nullptr;
     }
@@ -381,16 +388,18 @@ void McpServer::ToolWorkerEntry(void* arg) {
 }
 
 void McpServer::ToolWorkerLoop() {
-    ToolWorkItem item;
+    ToolWorkItem* item = nullptr;
     for (;;) {
         if (xQueueReceive(tool_worker_queue_, &item, portMAX_DELAY) != pdTRUE) continue;
-        auto result = item.tool->Call(item.arguments);
+        auto result = item->tool->Call(item->arguments);
         if (!result) {
             ESP_LOGE(TAG, "tools/call(worker): %s", result.error().c_str());
-            ReplyError(item.id, result.error(), item.sender);
-            continue;
+            ReplyError(item->id, result.error(), item->sender);
+        } else {
+            ReplyResult(item->id, *result, item->sender);
         }
-        ReplyResult(item.id, *result, item.sender);
+        delete item;
+        item = nullptr;
     }
 }
 
@@ -669,10 +678,16 @@ void McpServer::DoToolCall(int id, const std::string& tool_name, const cJSON* to
     if (tool->run_off_main()) {
         EnsureToolWorker();
         if (tool_worker_queue_ != nullptr) {
-            ToolWorkItem item{tool, std::move(arguments), id, std::move(response_sender)};
+            auto* item = new ToolWorkItem{tool, std::move(arguments), id,
+                                          std::move(response_sender)};
             if (xQueueSend(tool_worker_queue_, &item, 0) == pdTRUE) {
                 return;
             }
+            // 队列满：sender 已 move 进 item，用 item->sender 回错误后回收堆对象
+            ESP_LOGW(TAG, "tools/call: worker busy or unavailable: %s", tool_name.c_str());
+            ReplyError(item->id, -32000, "Tool worker busy, retry later", item->sender);
+            delete item;
+            return;
         }
         ESP_LOGW(TAG, "tools/call: worker busy or unavailable: %s", tool_name.c_str());
         ReplyError(id, -32000, "Tool worker busy, retry later", response_sender);

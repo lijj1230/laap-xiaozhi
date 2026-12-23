@@ -35,6 +35,10 @@
 #include <esp_log.h>
 #include <esp_http_client.h>
 #include <esp_crt_bundle.h>
+#include <esp_netif.h>     // self.device_ip：STA IP
+#include <esp_wifi.h>      // self.device_ip：SSID/RSSI
+#include <esp_timer.h>     // crashlog 上传节流
+#include <esp_app_desc.h>  // esp_app_get_description（固件版本元信息）
 #include <nvs.h>
 #include <mbedtls/base64.h>
 #include <atomic>
@@ -61,22 +65,79 @@ static uint32_t fnv1a(const std::string& s) {
   return h;
 }
 
-static std::string gitee_upload_insight(const std::string& titleRaw,
-                                        const std::string& bodyRaw) {
-  std::lock_guard<std::mutex> g(s_upMux);
-  // 令牌：NVS 读（配置入口=面板 POST /api/ins_token；无令牌=明确指引而非静默失败）
+// ---- Gitee contents API 通用上传（insight 与 crashlog 共用）----
+// 返回 HTTP status（<0=本地失败）；*resultOut："OK <path>" / "CONFLICT" / 人类可读失败原因
+// 令牌检查也在这里（两个上传工具的缺令牌指引一致）
+static int gitee_put_file(const std::string& path, const std::string& md,
+                          const std::string& commitMsg, std::string* resultOut) {
   char tok[80] = {0};
   size_t tokLen = sizeof(tok) - 1;
   {
     nvs_handle_t h;
-    if (nvs_open("laap", NVS_READONLY, &h) != ESP_OK)
-      return "未上传：令牌命名空间不可用。";
+    if (nvs_open("laap", NVS_READONLY, &h) != ESP_OK) {
+      *resultOut = "未上传：令牌命名空间不可用。";
+      return -2;
+    }
     esp_err_t e = nvs_get_str(h, "insTok", tok, &tokLen);
     nvs_close(h);
-    if (e != ESP_OK || tok[0] == '\0')
-      return "未上传：设备还没有配置 Gitee 令牌——请主人在灵台面板「改进提案」卡里粘贴令牌。"
-             "在配置之前，用 consciousness.record_insight 本地留痕即可。";
+    if (e != ESP_OK || tok[0] == '\0') {
+      *resultOut = "未上传：设备还没有配置 Gitee 令牌——请主人在灵台面板「改进提案」卡里粘贴令牌。"
+                   "在配置之前，用 consciousness.record_insight 本地留痕即可。";
+      return -2;
+    }
   }
+  // base64 缓冲按内容大小堆分配（原栈上 b64[1400] 是 TLS 任务栈溢出的帮凶之一）
+  size_t b64Len = 0;
+  size_t b64Cap = ((md.size() + 2) / 3) * 4 + 4;
+  char* b64 = (char*)malloc(b64Cap);
+  if (b64 == nullptr) { *resultOut = "未上传：内存不足（base64 缓冲）。"; return -2; }
+  int be = mbedtls_base64_encode((unsigned char*)b64, b64Cap, &b64Len,
+                                 (const unsigned char*)md.data(), md.size());
+  if (be != 0) { free(b64); *resultOut = "未上传：内容编码失败。"; return -2; }
+  std::string post = std::string("{\"access_token\":\"") + tok +
+                     "\",\"content\":\"" + std::string(b64, b64Len) +
+                     "\",\"message\":\"" + laap::json_escape(commitMsg) +
+                     "\",\"branch\":\"master\"}";
+  free(b64);
+  esp_http_client_config_t conf = {};
+  conf.url = ("https://gitee.com/api/v5/repos/lijj1230/laap-ota/contents/" + path).c_str();
+  conf.timeout_ms = 8000;
+  conf.buffer_size = 2048;
+  conf.buffer_size_tx = 3072;
+  conf.crt_bundle_attach = esp_crt_bundle_attach;
+  esp_http_client_handle_t hc = esp_http_client_init(&conf);
+  if (hc == nullptr) { *resultOut = "未上传：HTTP 客户端初始化失败（内存紧张）。"; return -2; }
+  esp_http_client_set_method(hc, HTTP_METHOD_POST);
+  esp_http_client_set_header(hc, "Content-Type", "application/json;charset=UTF-8");
+  int status = -1;
+  char resp[512] = {0};
+  if (esp_http_client_open(hc, (int)post.size()) == ESP_OK) {
+    esp_http_client_write(hc, post.data(), (int)post.size());
+    esp_http_client_fetch_headers(hc);
+    int n = esp_http_client_read(hc, resp, sizeof(resp) - 1);
+    status = esp_http_client_get_status_code(hc);
+    resp[n > 0 ? n : 0] = 0;
+    if (status == 201) {
+      *resultOut = "OK " + path;
+    } else if (status == 409 || strstr(resp, "already exists") != nullptr) {
+      *resultOut = "CONFLICT";
+    } else if (status == 401) {
+      *resultOut = "未上传：Gitee 令牌无效或过期——请主人在面板更新令牌。";
+    } else {
+      ESP_LOGW(TAG, "gitee 上传失败 status=%d resp=%.160s", status, resp);
+      *resultOut = "未上传：Gitee 拒绝（HTTP " + std::to_string(status) + "），稍后再试。";
+    }
+  } else {
+    *resultOut = "未上传：网络连接失败（设备暂时离线或 Gitee 不可达）。";
+  }
+  esp_http_client_close(hc);
+  esp_http_client_cleanup(hc);
+  return status;
+}
+
+static std::string gitee_upload_insight(const std::string& titleRaw,
+                                        const std::string& bodyRaw) {
+  std::lock_guard<std::mutex> g(s_upMux);
   // 节流（3/日）+ 同内容去重
   time_t now = time(nullptr);
   uint32_t today = (now > 1700000000) ? (uint32_t)(now / 86400) : 0;
@@ -96,13 +157,7 @@ static std::string gitee_upload_insight(const std::string& titleRaw,
   snprintf(meta, sizeof(meta), "\n\n---\n- 来源: 设备自主提案（世代 G%u）\n- 时间: %lu\n",
            (unsigned)laap::mind.generation(), (unsigned long)now);
   std::string md = "# " + title + "\n\n" + body + meta;
-  // base64（Gitee contents API 要求）
-  unsigned char b64[1400];
-  size_t b64Len = 0;
-  if (mbedtls_base64_encode(b64, sizeof(b64), &b64Len,
-                            (const unsigned char*)md.data(), md.size()) != 0)
-    return "未上传：内容编码失败。";
-  // 文件名：日期 + 内容哈希（冲突自动 -2 重试一次）
+  // 文件名：日期 + 内容哈希（409 冲突时换 -2 后缀重试一次）
   time_t nowT = time(nullptr);
   struct tm tv;
   gmtime_r(&nowT, &tv);
@@ -110,63 +165,58 @@ static std::string gitee_upload_insight(const std::string& titleRaw,
   uint32_t h32 = fnv1a(md);
   snprintf(fname, sizeof(fname), "%04d%02d%02d-%04x.md",
            tv.tm_year + 1900, tv.tm_mon + 1, tv.tm_mday, (unsigned)(h32 & 0xFFFF));
-  for (int attempt = 0; attempt < 2; attempt++) {
-  // 组 POST JSON（access_token/base64 无引号字符；message 审计修复：先截断原文
-  // 再转义——原版先 escape 后截断会砍在转义序列中间产出悬挂反斜杠=整个 POST
-  // JSON 非法，Gitee 恒 400 且同标题复现）
-  std::string path = std::string("insights/") + fname;
-  std::string post = std::string("{\"access_token\":\"") + tok +
-                     "\",\"content\":\"" + std::string((const char*)b64, b64Len) +
-                     "\",\"message\":\"insight from device: " +
-                     laap::json_escape(laap::utf8_cut(title, 30)) +
-                     "\",\"branch\":\"master\"}";
-    esp_http_client_config_t conf = {};
-    conf.url = ("https://gitee.com/api/v5/repos/lijj1230/laap-ota/contents/" + path).c_str();
-    conf.timeout_ms = 8000;
-    conf.buffer_size = 2048;
-    conf.buffer_size_tx = 3072;
-    conf.crt_bundle_attach = esp_crt_bundle_attach;
-    esp_http_client_handle_t hc = esp_http_client_init(&conf);
-    if (hc == nullptr) return "未上传：HTTP 客户端初始化失败（内存紧张）。";
-    esp_http_client_set_method(hc, HTTP_METHOD_POST);
-    esp_http_client_set_header(hc, "Content-Type", "application/json;charset=UTF-8");
-    char resp[512] = {0};
-    std::string result;
-    if (esp_http_client_open(hc, (int)post.size()) == ESP_OK) {
-      esp_http_client_write(hc, post.data(), (int)post.size());
-      esp_http_client_fetch_headers(hc);
-      int n = esp_http_client_read(hc, resp, sizeof(resp) - 1);
-      int status = esp_http_client_get_status_code(hc);
-      resp[n > 0 ? n : 0] = 0;
-      if (status == 201) {
-        s_upDayN++;
-        s_upLastHash = hash;
-        result = "已上传：" + path + "（主人的工程助手收割后可能出固件补丁）";
-      } else if (status == 409 || strstr(resp, "already exists") != nullptr) {
-        // 文件同名冲突：换后缀重试一次
-        if (attempt == 0) {
-          snprintf(fname, sizeof(fname), "%04d%02d%02d-%04x-2.md",
-                   tv.tm_year + 1900, tv.tm_mon + 1, tv.tm_mday, (unsigned)(h32 & 0xFFFF));
-          esp_http_client_close(hc);
-          esp_http_client_cleanup(hc);
-          continue;
-        }
-        result = "未上传：文件名冲突且重试失败。";
-      } else if (status == 401) {
-        result = "未上传：Gitee 令牌无效或过期——请主人在面板更新令牌。";
-      } else {
-        ESP_LOGW(TAG, "insight 上传失败 status=%d resp=%.160s", status, resp);
-        result = "未上传：Gitee 拒绝（HTTP " + std::to_string(status) + "），稍后再试。";
-      }
-    } else {
-      result = "未上传：网络连接失败（设备暂时离线或 Gitee 不可达）。";
-    }
-    esp_http_client_close(hc);
-    esp_http_client_cleanup(hc);
-    return result;
+  std::string msg = "insight from device: " + laap::utf8_cut(title, 30);
+  std::string result;
+  int status = gitee_put_file(std::string("insights/") + fname, md, msg, &result);
+  if (result == "CONFLICT") {
+    snprintf(fname, sizeof(fname), "%04d%02d%02d-%04x-2.md",
+             tv.tm_year + 1900, tv.tm_mon + 1, tv.tm_mday, (unsigned)(h32 & 0xFFFF));
+    status = gitee_put_file(std::string("insights/") + fname, md, msg, &result);
+    if (result == "CONFLICT") result = "未上传：文件名冲突且重试失败。";
   }
-  return "未上传：重试耗尽。";
+  if (status == 201 && result.compare(0, 3, "OK ") == 0) {
+    s_upDayN++;
+    s_upLastHash = hash;
+    return "已上传：" + result.substr(3) + "（主人的工程助手收割后可能出固件补丁）";
+  }
+  return result;
 }
+
+// ---- 故障日志直传（2026-12-23 主人建议）：崩溃史硬文件 → Gitee crashlogs/ ----
+// 独立于 insight 的额度（故障是稀缺事件），但 120s 内不重复（防云端连环重试刷屏）
+static std::string gitee_upload_crash_log() {
+  static std::mutex s_cMux;
+  static int64_t s_cLastUs = 0;
+  std::lock_guard<std::mutex> g(s_cMux);
+  int64_t nowUs = esp_timer_get_time();
+  if (s_cLastUs != 0 && nowUs - s_cLastUs < 120LL * 1000000LL)
+    return "未上传：刚上传过故障日志（2 分钟内），请稍后再试。";
+  std::string log = laap::life_crash_log_read(3500);
+  if (log.empty())
+    return "没有故障记录：设备的异常重启史是空的（一直很稳定）。";
+  time_t nowT = time(nullptr);
+  struct tm tv;
+  gmtime_r(&nowT, &tv);
+  char fname[48];
+  snprintf(fname, sizeof(fname), "crashlogs/%04d%02d%02d-%02d%02d%02d.md",
+           tv.tm_year + 1900, tv.tm_mon + 1, tv.tm_mday,
+           tv.tm_hour, tv.tm_min, tv.tm_sec);
+  char head[192];
+  snprintf(head, sizeof(head),
+           "# 设备故障日志\n\n- 固件: %s\n- 世代: G%u\n- 上传时间: %lu\n\n```\n",
+           esp_app_get_description()->version, (unsigned)laap::mind.generation(),
+           (unsigned long)nowT);
+  std::string md = std::string(head) + log + "\n```\n";
+  std::string result;
+  int status = gitee_put_file(fname, md, "crash log from device", &result);
+  if (result == "CONFLICT") result = "未上传：文件名冲突（同秒重复），稍后再试。";
+  if (status == 201) {
+    s_cLastUs = nowUs;
+    return std::string("已上传：") + fname + "（主人的工程助手会拉取分析崩溃原因）";
+  }
+  return result;
+}
+
 
 void laap_register_consciousness_tools() {
     auto& mcp = McpServer::GetInstance();
@@ -384,8 +434,11 @@ void laap_register_consciousness_tools() {
         "body: the proposal itself (<=400 chars) — what to change, why, expected effect. "
         "Use ONLY for actionable engineering ideas discovered during goal work; never for "
         "chat content or duplicate ideas already recorded via record_insight without new "
-        "detail. Max 3 uploads per day. Returns the saved file path, or a clear reason "
-        "(token not configured / daily limit / network failure).",
+        "detail. Max 3 uploads per day. RETURN-VALUE CONTRACT (strict): the upload "
+        "SUCCEEDED only if the reply starts with 已上传 — any reply starting with 未上传 "
+        "means it FAILED and the file does NOT exist; you must tell the owner the honest "
+        "result (including the reason, e.g. token not configured), NEVER claim success "
+        "before checking the reply.",
         PropertyList({Property("title", kPropertyTypeString).SetMaxLength(30),
                       Property("body", kPropertyTypeString).SetMaxLength(400)}),
         [](const PropertyList& properties) -> ReturnValue {
@@ -393,6 +446,62 @@ void laap_register_consciousness_tools() {
                                         properties["body"].value<std::string>());
         });
     if (up_tool != nullptr) up_tool->set_run_off_main(true);
+
+    // ---- 主人建议（2026-12-23）：网络身份自查 + 故障日志直传 ----
+    // 设备 IP 每次联网都可能变（DHCP/热点），云端 LLM 绝不该凭记忆猜——快工具，
+    // 协议任务就地执行（纯本地 API 无网络 IO）
+    mcp.AddTool("self.device_ip",
+                "Return this device's current network identity: IPv4 address, WiFi network "
+                "name (SSID), signal strength (rssi dBm), firmware version, uptime minutes "
+                "and the observatory panel URL. Call this whenever the owner asks for the "
+                "device's IP, the panel address, or reports connection problems — the address "
+                "changes with every network, NEVER recall or guess a previous one.",
+                PropertyList(),
+                [](const PropertyList&) -> ReturnValue {
+                    char ipStr[20] = "0.0.0.0";
+                    bool online = false;
+                    esp_netif_t* nif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+                    if (nif != nullptr) {
+                        esp_netif_ip_info_t ipInfo{};
+                        if (esp_netif_get_ip_info(nif, &ipInfo) == ESP_OK && ipInfo.ip.addr != 0) {
+                            snprintf(ipStr, sizeof(ipStr), IPSTR, IP2STR(&ipInfo.ip));
+                            online = true;
+                        }
+                    }
+                    if (!online) return std::string("{\"online\":false,\"note\":\"设备当前未连上 WiFi，IP 不可用\"}");
+                    char ssid[34] = {0};
+                    int8_t rssi = 0;
+                    wifi_ap_record_t ap{};
+                    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+                        rssi = ap.rssi;
+                        size_t sl = strnlen((const char*)ap.ssid, sizeof(ap.ssid));
+                        memcpy(ssid, ap.ssid, sl < sizeof(ssid) - 1 ? sl : sizeof(ssid) - 1);
+                    }
+                    char out[320];
+                    snprintf(out, sizeof(out),
+                             "{\"online\":true,\"ip\":\"%s\",\"panel\":\"http://%s:8080\","
+                             "\"wifi\":\"%s\",\"rssi\":%d,\"fw\":\"%s\",\"uptime_min\":%ld}",
+                             ipStr, ipStr, laap::json_escape(ssid).c_str(), (int)rssi,
+                             esp_app_get_description()->version,
+                             (long)(esp_timer_get_time() / 60000000LL));
+                    return std::string(out);
+                });
+
+    // 故障日志直传：崩溃史硬文件（/mem/crashlog.txt，与可淘汰的情景记忆分开）上传
+    // Gitee crashlogs/ ——主人说"设备重启了/又崩了"时调用，工程助手据此远程分析
+    auto* crash_tool = mcp.AddTool(
+        "self.upload_crash_log",
+        "Upload this device's crash/reboot history file to the owner's Gitee repo "
+        "(crashlogs/ folder) so the owner's engineering assistant can analyze failures "
+        "remotely. Call this when the owner reports the device crashed, rebooted by itself, "
+        "or behaved abnormally (frozen, lost its words mid-sentence). Returns 已上传 with "
+        "the file path on success, a clear reason otherwise (no crash records = the device "
+        "has been stable — say so honestly).",
+        PropertyList(),
+        [](const PropertyList&) -> ReturnValue {
+            return gitee_upload_crash_log();
+        });
+    if (crash_tool != nullptr) crash_tool->set_run_off_main(true);
 
     mcp.AddTool("consciousness.apply_rules",
                 "Add or update the life's behavior rules (MERGE semantics — existing rules are "

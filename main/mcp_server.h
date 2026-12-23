@@ -135,7 +135,11 @@ public:
     inline const T& value() const {
         auto value = std::get_if<T>(&value_);
         if (value == nullptr) {
-            esp_system_abort("MCP property value type does not match its declaration");
+            // 2026-12-23 P0：云端/内部路径访问到类型不符或未赋值的属性曾直接 abort
+            // 崩机（实测：web_search 崩机重启）——LLM 生态里参数异常是常态，返回
+            // 静态默认值降级而非崩溃
+            static T fallback{};
+            return fallback;
         }
         return *value;
     }
@@ -225,7 +229,11 @@ public:
                 return property;
             }
         }
-        esp_system_abort("MCP property lookup failed because the property was not declared");
+        // 2026-12-23 P0：实测崩溃点（"推进目标"会话中 web_search 崩机重启，panic
+        // 回溯锁定此处）——查不到声明键直接 abort 太脆。返回静态空属性降级，
+        // 配合 value<T>() 的类型防御，任何未声明/未赋值访问都是空值而非崩机
+        static Property empty("", kPropertyTypeString, std::string(""));
+        return empty;
     }
 
     auto begin() { return properties_.begin(); }

@@ -1,0 +1,348 @@
+I (81633) SystemInfo: free sram: 64471 minimal sram: 33468
+I (91633) SystemInfo: free sram: 64471 minimal sram: 33468
+I (93343) Backlight: Set brightness to 75
+I (93703) StateMachine: State: idle -> connecting
+I (93713) WifiStation: Setting WiFi power save level: PERFORMANCE (NONE)
+I (93713) wifi:Set ps type: 0, coexist: 0
+
+I (93823) MQTT: Session ID: 7c724a76
+I (93913) WifiStation: Setting WiFi power save level: PERFORMANCE (NONE)
+I (93913) wifi:Set ps type: 0, coexist: 0
+
+I (93913) StateMachine: State: connecting -> listening
+I (96533) Application: >> 推进目标。
+I (96533) StateMachine: State: listening -> speaking
+I (97993) Application: << % consciousness.get_status...
+I (97993) laap_mcp: MCP get_status ← 云端
+I (98753) Application: << % consciousness.recall...
+I (98763) laap_mcp: MCP recall「数字生命 情绪表达」← 云端
+I (99313) Application: << % self.web_search...
+
+MCP property lookup failed because the property was not declared
+
+
+Backtrace: 0x40385e6d:0x3fccc4e0 0x40385e39:0x3fccc500 0x4201c755:0x3fccc520 0x420219fc:0x3fccc550 0x4201cd4c:0x3fccc5c0 0x4201d992:0x3fccc660 0x4201d9e1:0x3fccc6c0
+
+
+
+
+ELF file SHA256: 2ab3f3a85
+
+Rebooting...
+���ESP-ROM:esp32s3-20210327
+Build:Mar 27 2021
+rst:0xc (RTC_SW_CPU_RST),boot:0xb (SPI_FAST_FLASH_BOOT)
+Saved PC:0x40386012
+SPIWP:0xee
+mode:DIO, clock div:1
+load:0x3fce2820,len:0x544
+load:0x403c8700,len:0xd14
+load:0x403cb700,len:0x2eb4
+entry 0x403c88f4
+I (39) octal_psram: vendor id    : 0x0d (AP)
+I (39) octal_psram: dev id       : 0x02 (generation 3)
+I (39) octal_psram: density      : 0x03 (64 Mbit)
+I (41) octal_psram: good-die     : 0x01 (Pass)
+I (45) octal_psram: Latency      : 0x01 (Fixed)
+I (49) octal_psram: VCC          : 0x01 (3V)
+I (53) octal_psram: SRF          : 0x01 (Fast Refresh)
+I (58) octal_psram: BurstType    : 0x01 (Hybrid Wrap)
+I (63) octal_psram: BurstLen     : 0x01 (32 Byte)
+I (67) octal_psram: Readlatency  : 0x02 (10 cycles@Fixed)
+I (72) octal_psram: DriveStrength: 0x00 (1/1)
+I (76) MSPI Timing: Enter psram timing tuning
+I (81) esp_psram: Found 8MB PSRAM device
+I (84) esp_psram: Speed: 80MHz
+I (87) cpu_start: Multicore app
+I (101) cpu_start: GPIO 44 and 43 are used as console UART I/O pins
+I (101) cpu_start: Pro cpu start user code
+I (101) cpu_start: cpu freq: 240000000 Hz
+I (103) app_init: Application information:
+I (107) app_init: Project name:     xiaozhi
+I (111) app_init: App version:      2.9.1
+I (115) app_init: Compile time:     Dec 22 2026 18:17:46
+I (120) app_init: ELF file SHA256:  2ab3f3a85...
+I (124) app_init: ESP-IDF:          v6.1-dirty
+I (128) efuse_init: Min chip rev:     v0.0
+I (132) efuse_init: Max chip rev:     v0.99 
+I (136) efuse_init: Chip rev:         v0.2
+I (140) heap_init: Initializing. RAM available for dynamic allocation:
+I (146) heap_init: At 3FCAFB80 len 00039B90 (230 KiB): RAM
+I (151) heap_init: At 3FCE9710 len 00005724 (21 KiB): RAM
+I (157) heap_init: At 3FCF0000 len 00008000 (32 KiB): DRAM
+I (162) heap_init: At 600FE000 len 00001FD8 (7 KiB): RTCRAM
+I (167) esp_psram: Adding pool of 8192K of PSRAM memory to heap allocator
+I (174) spi_flash: detected chip: generic
+I (177) spi_flash: flash io: qio
+I (181) sleep_gpio: Configure to isolate all GPIO pins in sleep state
+I (187) sleep_gpio: Enable automatic switching of GPIO sleep configuration
+I (193) main_task: Started on CPU0
+I (213) esp_psram: Reserving pool of 100K of internal memory for DMA/internal allocations
+I (213) main_task: Calling app_main()
+I (233) laap_boot: LAAP 意识组件初始化（纯本地+云注入）…
+I (253) laap_fs: conscious 挂载成功：总 2048KB / 已用 108KB
+I (393) laap_boot: 认知核心就绪：世代 G1481，记忆 333 条，规则 6 条
+W (403) laap_life: [黑匣子] 现场可考：拍9 最近记账kind=255 堆最低块33468B 已运行90s 目标1
+W (403) laap_life: [黑匣子] 上次重启原因: 程序崩溃（panic）
+I (553) laap_org: 沙盒谱系恢复：第6475代（出生6475 灭绝191）
+I (563) laap_r0: R0 状态恢复：steps=4355 roll=0.087
+I (563) temperature_sensor: Range [-10°C ~ 80°C], error < 1°C
+I (563) laap_life: 体温传感器就绪：36.6°C
+E (573) i2c.master: this port has not been initialized, please initialize it first
+I (583) laap_life: 节奏配置（NVS）：表达冷却240m 内省静默10m 内省间隔120m 静音窗21-8点 息屏1m
+I (593) laap_life: 意识心跳启动（10s 拍，纯本地+云注入）
+I (593) main: LAAP consciousness: G1481 mem=334 mood=lonely goal=找人说话
+I (603) MCP: Add tool: consciousness.get_status
+I (603) MCP: Add tool: consciousness.recall
+I (613) MCP: Add tool: consciousness.remember
+I (613) MCP: Add tool: consciousness.teach_skill
+I (623) MCP: Add tool: consciousness.add_intent
+I (623) MCP: Add tool: consciousness.goal_context
+I (623) MCP: Add tool: consciousness.goal_update
+I (633) MCP: Add tool: consciousness.propose_goal
+I (633) MCP: Add tool: consciousness.record_insight
+I (643) MCP: Add tool: consciousness.propose_skill
+I (643) MCP: Add tool: consciousness.judge_skill
+I (653) MCP: Add tool: self.upload_insight
+I (653) MCP: Add tool: consciousness.apply_rules
+I (653) MCP: Add tool: consciousness.log_turn
+I (663) MCP: Add tool: consciousness.night_review_context
+I (663) MCP: Add tool: consciousness.night_review_apply
+I (673) MCP: Add tool: consciousness.tune
+I (673) MCP: Add tool: self.web_search
+I (683) MCP: Add tool: self.paper_search
+I (683) MCP: Add tool: consciousness.research_note
+I (683) MCP: Add tool: self.ota_check
+I (693) laap_mcp: 意识 MCP 工具已注册（17 个）
+I (693) Board: UUID=c2ce91d7-c439-4bd2-b55a-1a0b4ff74cc2 SKU=lichuang-dev
+I (703) button: IoT Button Version: 4.2.1
+I (823) Display: Power management not supported
+I (863) LcdDisplay: Turning display on
+I (863) LcdDisplay: Initialize LVGL library
+I (863) LcdDisplay: Added 2560KB LVGL pool in PSRAM
+I (863) LcdDisplay: Use 2MB of PSRAM for image cache
+I (873) LcdDisplay: Initialize LVGL port
+I (873) LcdDisplay: Adding LCD display
+I (873) LVGL: Starting LVGL task
+I (903) s3 ll_cam: DMA Channel=1
+I (903) cam_hal: cam init ok
+I (913) ov7725: Mismatch PID=0xe8
+I (913) ov7760: Mismatch PID=0xe8
+I (913) gc032a: Mismatch PID=0x201
+I (913) camera: Camera PID=0x9b VER=0x00 MIDL=0x00 MIDH=0x00
+I (913) camera: Detected GC0308 camera
+I (923) camera: Detected camera at address=0x21
+I (1173) cam_hal: PSRAM DMA mode enabled
+I (1173) s3 ll_cam: node_size: 3840, nodes_per_line: 1, lines_per_node: 6
+I (1173) s3 ll_cam: dma_half_buffer_min:  3840, dma_half_buffer: 15360, lines_per_half_buffer: 24, dma_buffer_size: 153600
+I (1183) cam_hal: buffer_size: 153600, half_buffer_size: 15360, node_buffer_size: 3840, node_cnt: 40, total_cnt: 11
+I (1193) cam_hal: Allocating 168976 Byte frame buffer in PSRAM
+I (1193) cam_hal: Frame[0]: Offset: 16, Addr: 0x3C681CC0
+I (1203) cam_hal: cam config ok
+I (1203) gc0308: subsample win:640x480, ratio:0.500000
+I (1223) Esp32Camera: Camera initialized: format=0
+I (1223) MCP: Add tool: self.system.reconfigure_wifi
+I (1223) MCP: Add tool: self.set_press_to_talk
+I (1223) PressToTalkMcpTool: PressToTalkMcpTool initialized, current mode: click_to_talk
+I (1233) Backlight: Set brightness to 75
+I (1233) StateMachine: State: unknown -> starting
+W (1283) i2s_common: the rx channel on I2S0 is switched from master to slave for full-duplex mode
+I (1283) BoxAudioCodec: Duplex channels created
+I (1293) ES8311: Work in Slave mode
+I (1303) ES7210: Work in Slave mode
+I (1303) ES7210: Enable ES7210_INPUT_MIC1
+I (1313) ES7210: Enable ES7210_INPUT_MIC2
+I (1313) ES7210: Enable ES7210_INPUT_MIC3
+I (1313) ES7210: Enable ES7210_INPUT_MIC4
+I (1323) ES7210: Enable TDM mode
+I (1323) BoxAudioCodec: BoxAudioDevice initialized
+I (1323) AudioCodec: Audio codec started
+I (1323) Application: After board/audio init
+I (1323) SystemInfo: free sram: 140051 minimal sram: 63104
+I (1333) MCP: Add tool: self.get_device_status
+I (1333) MCP: Add tool: self.audio_speaker.set_volume
+I (1343) MCP: Add tool: self.screen.set_brightness
+I (1343) MCP: Add tool: self.screen.set_theme
+I (1353) MCP: Add tool: self.camera.take_photo
+I (1353) MCP: Add tool: self.get_system_info [user]
+I (1353) MCP: Add tool: self.reboot [user]
+I (1363) MCP: Add tool: self.upgrade_firmware [user]
+I (1363) MCP: Add tool: self.screen.get_info [user]
+I (1373) MCP: Add tool: self.screen.snapshot [user]
+I (1373) MCP: Add tool: self.screen.preview_image [user]
+I (1383) MCP: Add tool: self.assets.set_download_url [user]
+I (1383) WifiManager: Initializing...
+I (1393) pp: pp rom version: e7ae62f
+I (1393) net80211: net80211 rom version: e7ae62f
+I (1403) wifi:wifi driver task: 3fce7d3c, prio:23, stack:6656, core=0
+I (1403) wifi:wifi firmware version: e12a754
+I (1403) wifi:wifi certification version: v7.0
+I (1413) wifi:config NVS flash: disabled
+I (1413) wifi:config nano formatting: disabled
+I (1423) wifi:Init data frame dynamic rx buffer num: 6
+I (1423) wifi:Init dynamic rx mgmt buffer num: 5
+I (1423) wifi:Init management short buffer num: 32
+I (1433) wifi:Init dynamic tx buffer num: 32
+I (1433) wifi:Init static tx FG buffer num: 2
+I (1443) wifi:Init static rx buffer size: 1600
+I (1443) wifi:Init static rx buffer num: 3
+I (1453) wifi:Init dynamic rx buffer num: 6
+I (1453) wifi_init: rx ba win: 3
+I (1453) wifi_init: accept mbox: 6
+I (1463) wifi_init: tcpip mbox: 16
+I (1463) wifi_init: udp mbox: 6
+I (1463) wifi_init: tcp mbox: 6
+I (1463) wifi_init: tcp tx win: 5760
+I (1473) wifi_init: tcp rx win: 5760
+I (1473) wifi_init: tcp mss: 1440
+I (1473) WifiManager: Initialized
+I (1483) WifiBoard: Starting WiFi connection attempt
+I (1483) WifiManager: Starting station
+I (1493) WifiStation: Station DHCP hostname: Xiaozhi-A6AC
+I (1493) phy_init: phy_version 712,87e8c20e,Apr 13 2026,18:51:10
+I (1533) wifi:mode : sta (30:ed:a0:b6:a6:ac)
+I (1533) wifi:enable tsf
+I (1533) WifiStation: Scanning 2 saved channels
+I (1533) WifiBoard: WiFi scanning
+I (2023) WifiStation: Found AP: REDMI K90 Ultra, BSSID: 7a:50:21:e8:73:7d, RSSI: -29, Channel: 1, Authmode: 3
+I (2023) WifiBoard: WiFi connecting to REDMI K90 Ultra
+W (2023) wifi:Password length matches WPA2 standards, authmode threshold changes from OPEN to WPA2
+I (2083) wifi:new:<1,1>, old:<1,0>, ap:<255,255>, sta:<1,1>, prof:1, snd_ch_cfg:0x0
+I (2093) wifi:state: init -> auth (0xb0)
+I (2093) wifi:state: auth -> init (0x1c0)
+I (2093) wifi:new:<1,0>, old:<1,1>, ap:<255,255>, sta:<1,1>, prof:1, snd_ch_cfg:0x0
+I (2103) wifi:new:<1,1>, old:<1,0>, ap:<255,255>, sta:<1,1>, prof:1, snd_ch_cfg:0x0
+I (2103) wifi:state: init -> auth (0xb0)
+I (2123) wifi:state: auth -> assoc (0x0)
+I (2153) wifi:state: assoc -> run (0x10)
+I (2183) wifi:connected with REDMI K90 Ultra, aid = 9, channel 1, 40U, bssid = 7a:50:21:e8:73:7d
+I (2183) wifi:security: WPA2-PSK, phy: bgn, rssi: -30, cipher(pairwise:0x3, group:0x3), pmf:0
+I (2183) wifi:pm start, type: 1
+
+I (2183) wifi:dp: 1, bi: 102400, li: 10, scale listen interval from 1024000 us to 1024000 us
+I (2193) wifi:set rx beacon pti, rx_bcn_pti: 0, bcn_timeout: 25000, mt_pti: 0, mt_time: 10000
+I (2223) wifi:<ba-add>idx:0 (ifx:0, 7a:50:21:e8:73:7d), tid:0, ssn:1, winSize:64
+I (2273) wifi:AP's beacon interval = 102400 us, DTIM period = 2
+I (3233) esp_netif_handlers: sta ip: 10.146.127.197, mask: 255.255.255.0, gw: 10.146.127.82
+I (3233) WifiStation: Got IP: 10.146.127.197
+I (3233) WifiBoard: Connected to WiFi: REDMI K90 Ultra
+I (3233) Application: Network connected
+I (3233) StateMachine: State: starting -> activating
+I (3243) Assets: The storage free size is 21504 KB
+I (3243) Assets: The assets map size is 1792 KB (partition 6144 KB)
+I (3353) Assets: The checksum calculation time is 102 ms
+I (3353) MODEL_LOADER: Successfully load srmodels
+I (3363) Assets: Refreshing display theme...
+W (3363) EmojiCollection: Emoji not found: robot_2
+I (3363) Ota: Current version: 2.9.1
+I (3363) Ota: Current version: 2.9.1（静态版本源）
+I (3693) laap_web: LAAP 面板就绪：http://10.146.127.197:8080
+I (4593) HttpClient: Established new connection to gitee.com:443 protocol=https cost=1220
+I (4773) Ota: HTTP 302 → https://raw.giteeusercontent.com/lijj1230/laap-ota/raw/master/ota/ota.json?signature=RBF1x-3o0_FQPGI49VIFR0Sd6JVAiiFdSJMyn0sYxaj7f1VYXX_UhgdkXabRxeJIIi-RyY7YxizUz2t2tRcKGzxLuL0qj_R9M9AGvoAFnOojSayBu-koz8KzorQxtNPEVdphgjOF08YaIhAoKX1SLr55GkTBSas-YI12iXLP9NufIquhnLwK8I5VzkvgtmzlQ2Sw9KdWJ8HseTXnVKl9lmf1OEzb1N6lPU_Us_8LvhiLTb-RdxSHa1fee32bmCpzEgjnF2ZSW7O47QbTXIubiAanBa454AiZIkhcUA%3D%3D
+I (6163) HttpClient: Established new connection to raw.giteeusercontent.com:443 protocol=https cost=1370
+I (6443) HttpClient: HTTP connection closed
+I (6443) Ota: Current is the latest version
+I (6443) Ota: Running partition: ota_0
+W (6443) Application: No protocol specified in the OTA config, using MQTT
+I (6453) MQTT: Connecting to endpoint api.tenclass.net:8883
+I (6473) MQTT: Resolved MQTT host api.tenclass.net -> 47.112.110.152
+I (7603) MQTT: Connected to endpoint
+I (7603) Application: Activation done
+I (7603) SystemInfo: free sram: 72211 minimal sram: 39812
+I (7603) StateMachine: State: activating -> idle
+I (7603) WifiStation: Setting WiFi power save level: LOW_POWER (MAX_MODEM)
+I (7613) wifi:Set ps type: 2, coexist: 0
+
+I (7623) AfeAudioEngine: Model 0: wn9_nihaoxiaozhi_tts
+I (7623) WakeWordCache: Allocated 64000 bytes in PSRAM
+I (7623) AFE_CONFIG: Set WakeNet Model: wn9_nihaoxiaozhi_tts
+I (7633) AfeAudioEngine: Before AFE create: free=81671 min=39812 largest=31744
+MC Quantized wakenet9: wakenet9l_tts1h8_你好小智_3_0.631_0.635, tigger:v4, mode:0, p:0, (May 25 2026 15:51:00)
+I (7723) AFE: AFE Version: (1MIC_V251128)
+I (7733) AFE: Input PCM Config: total 2 channels(1 microphone, 1 playback), sample rate:16000
+I (7743) AFE: AFE Pipeline: [input] -> |AEC(FD_LOW_COST, NLP_VERY_AGGRESSIVE)| -> |VAD(WebRTC)| -> |WakeNet(wn9_nihaoxiaozhi_tts,)| -> [output]
+I (7753) AFE: AFE Version: (1MIC_V251128)
+I (7753) AFE: Input PCM Config: total 2 channels(1 microphone, 1 playback), sample rate:16000
+I (7763) AFE: AFE Pipeline: [input] -> |VAD(WebRTC)| -> [output]
+I (7773) AfeAudioEngine: Initialized FD AFE, detector: WakeNet, NS: off, feed: 512, fetch: 512
+I (7773) AfeAudioEngine: After AFE create: free=60127 min=33468 largest=25600
+I (7783) I2S_IF: Paired data: 0x3fce07c0, current mode: playback, paired in_enable: 0, paired out_enable: 0
+I (7793) I2S_IF: STD: TX, data_bit: 16, slot_bit: 16, ws_width: 16, slot_mode: MONO, slot_mask: 0x1
+I (7803) I2S_IF: STD: TX, sample_rate_hz: 24000, mclk_multiple: 256, clk_src: 6
+I (7823) Adev_Codec: Open codec device OK
+I (7823) AudioCodec: Set output enable to true
+I (7823) I2S_IF: Peer mode playback need extend bits 32 to 64
+I (7823) AudioService: Resampling audio from 16000 to 24000
+I (7823) I2S_IF: TDM: RX, data_bit: 16, slot_bit: 16, ws_width: 32, total_slot: 4, slot_mask: 0x3
+I (7843) I2S_IF: TDM: RX, sample_rate_hz: 24000, mclk_multiple: 256, clk_src: 6
+I (7853) I2S_IF: STD: TX, data_bit: 16, slot_bit: 32, ws_width: 32, slot_mode: MONO, slot_mask: 0x1
+I (7853) I2S_IF: STD: TX, sample_rate_hz: 24000, mclk_multiple: 256, clk_src: 6
+I (7863) ES7210: Bits 16
+I (7873) ES7210: Enable ES7210_INPUT_MIC1
+I (7873) ES7210: Enable ES7210_INPUT_MIC2
+I (7883) ES7210: Enable ES7210_INPUT_MIC3
+I (7883) ES7210: Enable ES7210_INPUT_MIC4
+I (7883) ES7210: Enable TDM mode
+I (7893) ES7210: Unmuted
+I (7893) Adev_Codec: Open codec device OK
+I (7893) AudioCodec: Set input enable to true
+I (10643) laap_imu: QMI8658 就绪（I2C1 总线复用，世界模型 motion 通道激活）
+I (19333) SystemInfo: free sram: 65587 minimal sram: 33468
+I (29333) SystemInfo: free sram: 64623 minimal sram: 33468
+I (39333) SystemInfo: free sram: 65587 minimal sram: 33468
+I (49333) SystemInfo: free sram: 64623 minimal sram: 33468
+I (59333) SystemInfo: free sram: 65611 minimal sram: 33468
+I (60703) Backlight: Set brightness to 0
+I (60703) laap_life: 闲置 1 分钟，息屏
+I (69333) SystemInfo: free sram: 64647 minimal sram: 33468
+I (79333) SystemInfo: free sram: 65611 minimal sram: 33468
+I (89333) SystemInfo: free sram: 64647 minimal sram: 33468
+I (99333) SystemInfo: free sram: 65611 minimal sram: 33468
+I (109333) SystemInfo: free sram: 64647 minimal sram: 33468
+I (119333) SystemInfo: free sram: 65611 minimal sram: 33468
+I (129333) SystemInfo: free sram: 64675 minimal sram: 33468
+I (139333) SystemInfo: free sram: 65639 minimal sram: 33468
+I (149333) SystemInfo: free sram: 64675 minimal sram: 33468
+I (159333) SystemInfo: free sram: 65639 minimal sram: 33468
+I (169333) SystemInfo: free sram: 64675 minimal sram: 33468
+I (179333) SystemInfo: free sram: 65639 minimal sram: 33468
+I (189333) SystemInfo: free sram: 64675 minimal sram: 33468
+I (199333) SystemInfo: free sram: 65639 minimal sram: 33468
+I (209333) SystemInfo: free sram: 64675 minimal sram: 33468
+I (219333) SystemInfo: free sram: 65639 minimal sram: 33468
+I (229333) SystemInfo: free sram: 64675 minimal sram: 33468
+I (239333) SystemInfo: free sram: 65639 minimal sram: 33468
+I (249333) SystemInfo: free sram: 64651 minimal sram: 33468
+I (259333) SystemInfo: free sram: 64675 minimal sram: 33468
+I (269333) SystemInfo: free sram: 64675 minimal sram: 33468
+I (279333) SystemInfo: free sram: 64675 minimal sram: 33468
+I (289333) SystemInfo: free sram: 64675 minimal sram: 33468
+I (299333) SystemInfo: free sram: 64675 minimal sram: 33468
+I (309333) SystemInfo: free sram: 64675 minimal sram: 33468
+I (319333) SystemInfo: free sram: 64675 minimal sram: 33468
+I (329333) SystemInfo: free sram: 64675 minimal sram: 33468
+I (339333) SystemInfo: free sram: 64675 minimal sram: 33468
+I (349333) SystemInfo: free sram: 64675 minimal sram: 33468
+I (359333) SystemInfo: free sram: 64675 minimal sram: 33468
+I (369333) SystemInfo: free sram: 64675 minimal sram: 33468
+I (379333) SystemInfo: free sram: 64675 minimal sram: 33468
+I (389333) SystemInfo: free sram: 64675 minimal sram: 33468
+I (399333) SystemInfo: free sram: 64675 minimal sram: 33468
+I (409333) SystemInfo: free sram: 64675 minimal sram: 33468
+I (419333) SystemInfo: free sram: 64675 minimal sram: 33468
+I (429333) SystemInfo: free sram: 64675 minimal sram: 33468
+I (439333) SystemInfo: free sram: 64675 minimal sram: 33468
+I (449333) SystemInfo: free sram: 64675 minimal sram: 33468
+I (459333) SystemInfo: free sram: 64675 minimal sram: 33468
+I (469333) SystemInfo: free sram: 64675 minimal sram: 33468
+I (479333) SystemInfo: free sram: 64675 minimal sram: 33468
+I (489333) SystemInfo: free sram: 64675 minimal sram: 33468
+I (499333) SystemInfo: free sram: 64675 minimal sram: 33468
+I (509333) SystemInfo: free sram: 64675 minimal sram: 33468
+I (519333) SystemInfo: free sram: 64675 minimal sram: 33468
+I (529333) SystemInfo: free sram: 64675 minimal sram: 33468
+I (539333) SystemInfo: free sram: 64675 minimal sram: 33468
+I (549333) SystemInfo: free sram: 64675 minimal sram: 33468
+I (559333) SystemInfo: free sram: 64675 minimal sram: 33468
+I (569333) SystemInfo: free sram: 64675 minimal sram: 33468
+I (579333) SystemInfo: free sram: 64675 minimal sram: 33468

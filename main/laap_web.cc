@@ -45,7 +45,7 @@ static const char* PAGE_HTML = R"HTML(<!doctype html><html lang="zh"><head><meta
  --line:rgba(232,228,218,.09);--line2:rgba(232,228,218,.16);
  --fg:#e6e3db;--dim:#98958c;--faint:#716e66;
  --sage:#96b0a1;--mist:#8ba4bd;--rose:#c09d99;--gold:#c8b28b;--lilac:#a89fc7;
- --serif:Georgia,"Times New Roman","Songti SC","STSong","SimSun",serif;
+ --serif:system-ui,-apple-system,"Segoe UI","PingFang SC","HarmonyOS Sans SC","MiSans","Microsoft YaHei",sans-serif;
 }
 *{box-sizing:border-box}
 html{-webkit-text-size-adjust:100%}

@@ -1,0 +1,8 @@
+I (21633) SystemInfo: free sram: 64383 minimal sram: 33468
+I (31633) SystemInfo: free sram: 64455 minimal sram: 33468
+I (41633) SystemInfo: free sram: 64455 minimal sram: 33468
+I (51633) SystemInfo: free sram: 64455 minimal sram: 33468
+I (60983) Backlight: Set brightness to 0
+I (60993) laap_life: 闲置 1 分钟，息屏
+I (61633) SystemInfo: free sram: 64463 minimal sram: 33468
+I (71633) SystemInfo: free sram: 64471 minimal sram: 33468

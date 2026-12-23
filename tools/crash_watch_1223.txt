@@ -1,0 +1,36 @@
+I (105319) SystemInfo: free sram: 64791 minimal sram: 33468
+I (115319) SystemInfo: free sram: 64791 minimal sram: 33468
+I (125319) SystemInfo: free sram: 65775 minimal sram: 33468
+I (135319) SystemInfo: free sram: 64811 minimal sram: 33468
+I (138329) Backlight: Set brightness to 75
+I (138689) StateMachine: State: idle -> connecting
+I (138699) WifiStation: Setting WiFi power save level: PERFORMANCE (NONE)
+I (138699) wifi:Set ps type: 0, coexist: 0
+
+I (138859) MQTT: Session ID: 3bb4c98d
+I (138909) WifiStation: Setting WiFi power save level: PERFORMANCE (NONE)
+I (138909) wifi:Set ps type: 0, coexist: 0
+
+I (138909) StateMachine: State: connecting -> listening
+I (148319) SystemInfo: free sram: 61095 minimal sram: 33468
+I (158009) MQTT: Closing audio channel, send_goodbye: 1
+I (158009) WifiStation: Setting WiFi power save level: LOW_POWER (MAX_MODEM)
+I (158009) wifi:Set ps type: 2, coexist: 0
+
+I (158009) StateMachine: State: listening -> idle
+I (159119) MQTT: Received goodbye message, session_id: 3bb4c98d
+I (159119) MQTT: Closing audio channel, send_goodbye: 0
+I (159119) WifiStation: Setting WiFi power save level: LOW_POWER (MAX_MODEM)
+I (159119) wifi:Set ps type: 2, coexist: 0
+
+I (167319) SystemInfo: free sram: 64715 minimal sram: 33468
+I (177319) SystemInfo: free sram: 65679 minimal sram: 33468
+I (187319) SystemInfo: free sram: 64715 minimal sram: 33468
+I (197319) SystemInfo: free sram: 65679 minimal sram: 33468
+I (207319) SystemInfo: free sram: 64715 minimal sram: 33468
+I (217319) SystemInfo: free sram: 65679 minimal sram: 33468
+I (221109) Backlight: Set brightness to 0
+I (221109) laap_life: 闲置 1 分钟，息屏
+I (227319) SystemInfo: free sram: 64715 minimal sram: 33468
+I (237319) SystemInfo: free sram: 65679 minimal sram: 33468
+I (247319) SystemInfo: free sram: 64715 minimal sram: 33468

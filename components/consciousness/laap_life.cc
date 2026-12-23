@@ -1708,6 +1708,28 @@ static const char* rst_reason_cn() {
   }
 }
 
+// 故障日志文件：追加 + 滚动上限（>3.5KB 砍掉前一半，最新崩溃始终在窗口内；
+// 每条 ~100B、崩溃是低频事件，滚动成本可忽略）
+static void crashlog_append(const std::string& line) {
+  const char* kPath = "/mem/crashlog.txt";
+  if (laap::fs_size(kPath) > 3500) {
+    std::string all;
+    if (laap::fs_read(kPath, all) && all.size() > 200) {
+      size_t half = all.find('\n', all.size() / 2);
+      if (half != std::string::npos)
+        laap::fs_write_buf(kPath, all.data() + half + 1, all.size() - half - 1);
+    }
+  }
+  laap::fs_append(kPath, line);
+}
+
+std::string life_crash_log_read(int maxBytes) {
+  std::string all;
+  if (!laap::fs_read("/mem/crashlog.txt", all)) return "";
+  if ((int)all.size() <= maxBytes) return all;
+  return all.substr(all.size() - maxBytes);   // 尾部优先（最新崩溃）
+}
+
 // ============================================================
 // 心跳任务：10s 一拍
 // ============================================================
@@ -2221,6 +2243,18 @@ void life_start() {
   }
   if (const char* why = rst_reason_cn()) {
     ESP_LOGW(TAG, "[黑匣子] 上次重启原因: %s", why);
+    // 故障日志文件（self.upload_crash_log 上传 Gitee 供主人的工程助手分析）：
+    // 与情景记忆分开——记忆会淘汰，这里的硬日志保证"崩溃史"可考
+    {
+      char cline[160];
+      snprintf(cline, sizeof(cline),
+               "G%u 异常重启：%s，崩溃前心跳拍%lu、堆最低块%uB、已运行%lus",
+               (unsigned)mind.generation(), why,
+               (unsigned long)(hasBB ? bb.beatNo : 0),
+               (unsigned)(hasBB ? bb.heapMin : 0),
+               (unsigned long)(hasBB ? bb.upSec : 0));
+      crashlog_append(cline);
+    }
     if (memory.count() > 0) {
       std::string ev = std::string("[黑匣子] 刚才发生了一次异常重启（") + why + "）";
       if (hasBB) {

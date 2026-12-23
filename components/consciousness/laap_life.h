@@ -52,6 +52,9 @@ std::string life_propose_skill(const std::string& trigger, const std::string& in
 std::string life_judge_skill(int idx, bool good);             // 回放验证裁决（内部带元认知门控+快照+留痕）
 std::string life_retire_skill(const std::string& trigger);    // 主人/面板手动退役自生技能
 
+// ---- 故障日志（self.upload_crash_log 后端）：崩溃史硬文件，与可淘汰的记忆分开 ----
+std::string life_crash_log_read(int maxBytes);   // 读尾部（最新崩溃优先）；空=无记录
+
 // ---- 意向内部通道：思考/整理只在内核留记录，不出声（2026-11-13 定案）----
 // goal_context/goal_update MCP 后端
 std::string life_goal_context();
