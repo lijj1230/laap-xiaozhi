@@ -116,10 +116,17 @@ static std::string parse_mood(const std::string& l) {
 // 'M'ajor=永久保护（淘汰加分）/ 'N'=常规（默认，旧行无字段）/ 'X'=噪音（不召回、
 // 淘汰降权）。写时由 logGoalEvent 按角色+重要性派生，整理可经 tidyOps op:grade 改。
 static char parse_gr(const std::string& l) {
-  size_t gp = l.find("\"gr\":\"");
-  if (gp == std::string::npos) return 'N';
-  char c = l[gp + 6];
-  return (c == 'M' || c == 'X') ? c : 'N';
+  // 对抗审查 P2：锚定顶层键——正文里主人说的 "gr":"X" 经转义落盘为 \"gr\":\"X\"，
+  // find 会命中其转义后半 → 幻影噪音档让该条记忆被召回永久跳过。顶层键前一字符必为 { 或 ,
+  size_t gp = 0;
+  while ((gp = l.find("\"gr\":\"", gp)) != std::string::npos) {
+    if (gp > 0 && (l[gp - 1] == '{' || l[gp - 1] == ',')) {
+      char c = l[gp + 6];
+      return (c == 'M' || c == 'X') ? c : 'N';
+    }
+    gp += 6;
+  }
+  return 'N';
 }
 
 // ---- C4 tombstone（Graphiti "不删除只标失效"借鉴）----
@@ -127,9 +134,14 @@ static char parse_gr(const std::string& l) {
 // 整理素材（行号口径除名）、不进工作环，但物理保留（成长史可考）——淘汰重写
 // 时 score×0.4 加速自然遗忘，最终仍会被淘汰机制收走（墓碑不是永生）。
 static long parse_x1(const std::string& l) {
-  size_t xp = l.find("\"x1\":");
-  if (xp == std::string::npos) return 0;
-  return strtol(l.c_str() + xp + 5, nullptr, 10);
+  // 同 parse_gr：锚定顶层键（正文 "x1":123 转义后的幻影命中=静默吞记忆）
+  size_t xp = 0;
+  while ((xp = l.find("\"x1\":", xp)) != std::string::npos) {
+    if (xp > 0 && (l[xp - 1] == '{' || l[xp - 1] == ','))
+      return strtol(l.c_str() + xp + 5, nullptr, 10);
+    xp += 5;
+  }
+  return 0;
 }
 
 // 有效行 = 非空（首尾空白/CR 已裁）且非 tombstone。行号口径的唯一定义——
@@ -207,7 +219,10 @@ bool MemorySystem::begin() {
         if (clean.size() != ln.size()) changed = true;
         out.add(clean);
         out.add("\n", 1);
-        count_++;
+        // 对抗审查 P2：计数用 line_effective 口径（非空+非墓碑）——墓碑行物理保留
+        // 但不计数。此前按"非空"计数，重启后 count_ 虚高（与 onRestored 口径分叉）
+        std::string eff = ln;
+        if (line_effective(eff)) count_++;
       }
       if (changed) {
         if (out.ok) {
@@ -1039,7 +1054,18 @@ void MemorySystem::applyTidyOps(const std::string& opsJson) {
       }
     }
     if (stone) {
-      out.add(tombstone_line(l, xts));
+      std::string st = tombstone_line(l, xts);
+      if (st == l) {
+        // 行缺 "t": 键无法插入墓碑（审查 B-P3）：若仍计删除，这条记忆下次
+        // 还会被判有效——"删了却复活"。保留原文、不进墓碑统计，记警告暴露格式损坏
+        ESP_LOGW(TAG, "行 %d 墓碑化失败（缺 \"t\": 键），按保留处理", lineno);
+        out.add(l);
+        out.add("\n", 1);
+        keptAll++;
+        keptEff++;
+        continue;
+      }
+      out.add(st);
       out.add("\n", 1);
       keptAll++;
       tmb++;

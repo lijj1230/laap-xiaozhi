@@ -95,7 +95,12 @@ static NetworkResult<> FollowRedirects(Http* http, const std::string& method,
         }
         if (loc.rfind("//", 0) == 0) {     // scheme-relative（//host/path）：仅补协议头
             loc = "https:" + loc;          // 静态版本源恒为 https；不能拼成 origin//host
-        } else if (loc.rfind("http", 0) != 0) {   // 相对路径：按 origin 补全
+        } else if (loc.rfind("http:", 0) == 0) {
+            // 对抗审查 P3 加固：TLS 保护的版本源可用 302 把固件下载降级为明文 http
+            //（无签名校验=投毒面）——拒绝明文重定向
+            ESP_LOGE(TAG, "拒绝明文 http 重定向：%s", loc.c_str());
+            return std::unexpected(NetworkError::InvalidArgument());
+        } else if (loc.rfind("https:", 0) != 0) {   // 相对路径：按 origin 补全
             size_t sp = url.find("//");
             if (sp == std::string::npos)
                 return std::unexpected(NetworkError::InvalidArgument());
@@ -462,6 +467,9 @@ bool Ota::Upgrade(const std::string& firmware_url, std::function<void(int progre
         auto ret = http->Read(buffer + buffer_offset, page_size - buffer_offset);
         if (!ret) {
             ESP_LOGE(TAG, "Failed to read HTTP data: %s", ret.error().ToString().c_str());
+            // 对抗审查 P2：读错误路径必须 abort 释放 ota_ops 条目——否则分区被
+            // 句柄钉死，重启前所有 OTA 恒 ESP_ERR_OTA_PARTITION_CONFLICT
+            if (update_handle) esp_ota_abort(update_handle);
             heap_caps_free(buffer);
             return false;
         }
@@ -526,6 +534,14 @@ bool Ota::Upgrade(const std::string& firmware_url, std::function<void(int progre
         if (is_last_chunk) {
             break;
         }
+    }
+    if (!image_header_checked) {
+        // 对抗审查 P3：chunked 放行后若收到 200+空/极短体（不足镜像头），走到这里
+        // 时 update_handle 仍为 0——干净退出而非对 0 句柄 write/end（IDF 返回干净
+        // 错误不崩溃，但日志误导）
+        heap_caps_free(buffer);
+        ESP_LOGE(TAG, "响应体不足镜像头（%uB），升级中止", (unsigned)total_read);
+        return false;
     }
     http->Close();
     heap_caps_free(buffer);

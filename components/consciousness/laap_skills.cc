@@ -26,6 +26,9 @@ std::string utf8_cut(const std::string& s, size_t maxBytes) {
 // 行内清洗：分隔符与换行全部替换（防行式格式被字段内容击穿）
 static void sanitize_row(std::string& v) {
   size_t p;
+  const char* kSkeleton[] = {"「", "」", "→", "（自生", "已验证", "[自生技能]", "[自生"};   // 2026-12-23 对抗审查 P2：
+  for (const char* tok : kSkeleton)   // promptLine 输出骨架 token（「」→、已验证标记、段落头）——
+    while ((p = v.find(tok)) != std::string::npos) v.erase(p, strlen(tok));   // 敌对 LLM 可借字段内容伪造技能行/验证标记，入库前一并清除
   while ((p = v.find('|')) != std::string::npos) v[p] = ' ';
   while ((p = v.find('\n')) != std::string::npos) v[p] = ' ';
   while ((p = v.find('\r')) != std::string::npos) v[p] = ' ';
@@ -374,12 +377,10 @@ std::string LaapSkills::judgeCandidate(int idx, bool good, int curTotalN, int cu
   if (selfActiveN() >= SELF_SKILL_MAX) {
     return "拒（自生技能已满 " + std::to_string(SELF_SKILL_MAX) + " 条，先退役一条）";
   }
-  if (n_ >= SKILLS_MAX) {
-    int coldest = 0;
-    for (int k = 1; k < n_; k++) if (s_[k].hits < s_[coldest].hits) coldest = k;
-    s_[coldest] = s_[n_ - 1];
-    n_--;
-  }
+  // 审计修复（2026-12-23 对抗审查 P1）：这里此前有一段"先淘汰再插入"的非事务写法——
+  // 它先把最冷技能顶掉（n_--），导致下方事务化分支的 n_>=SKILLS_MAX 恒假、evicted
+  // 备份永不生效；save() 失败时回滚只弹出新条，被顶掉的技能静默丢失且会在下次成功
+  // save 时固化。删除该段，唯一写入路径就是下方带完整回滚的事务化分支。
   Skill s;
   s.trig = p.trig;
   s.instr = p.instr;
@@ -418,7 +419,9 @@ std::string LaapSkills::judgeCandidate(int idx, bool good, int curTotalN, int cu
     return "转试用（候选区清理落盘失败，下次验证会按重复自动弃掉）";
   }
   ESP_LOGI(TAG, "技能候选回放通过 → 试用：「%s」→ %s", s.trig.c_str(), s.instr.c_str());
-  return "转试用";
+  // 返回串带实际裁到的触发词：面板/云端可核对与自己预期的是否同一条（候选区
+  // 并发删改时 idx 会漂移——审查 P2-3 的缓解），不符即重查 get_status
+  return "转试用：「" + s.trig + "」→ " + s.instr;
 }
 
 std::string LaapSkills::settleByTrig(const std::string& trigger, bool good) {
@@ -430,6 +433,7 @@ std::string LaapSkills::settleByTrig(const std::string& trigger, bool good) {
   uint8_t oldSt = s_[i].st;
   bool retired = false;
   std::string trig, instr;
+  Skill back;
   if (good) {
     if (s_[i].ev < 9) s_[i].ev++;
   } else {
@@ -441,6 +445,8 @@ std::string LaapSkills::settleByTrig(const std::string& trigger, bool good) {
     retired = true;
     trig = s_[i].trig;
     instr = s_[i].instr;
+    back = s_[i];   // 整结构备份（2026-12-23 对抗审查 P1：只回填 trig/instr/st/ev/rf
+                    // 会把左移时抄来的邻居技能的 hits/born/base* 留在复活槽里）
     for (int k = i; k < n_ - 1; k++) s_[k] = s_[k + 1];
     n_--;
   }
@@ -449,8 +455,7 @@ std::string LaapSkills::settleByTrig(const std::string& trigger, bool good) {
   if (!save()) {
     if (retired) {
       for (int k = n_; k > i; k--) s_[k] = s_[k - 1];
-      s_[i].trig = trig;
-      s_[i].instr = instr;
+      s_[i] = back;   // 整结构一次还原（含账目字段）
       n_++;
     }
     s_[i].st = oldSt;
@@ -478,17 +483,11 @@ std::string LaapSkills::retireByTrig(const std::string& trigger) {
   if (i < 0) return "";
   if (s_[i].st == 0) return "";   // 主人教的技能不走此通道（重教覆盖/clear）
   std::string trig = s_[i].trig, instr = s_[i].instr;
-  uint8_t st = s_[i].st;
-  uint16_t hits = s_[i].hits;
+  Skill back = s_[i];   // 整结构备份（同 settleByTrig 修复：回滚不得丢 ev/rf/born/base*）
   for (int k = i; k < n_ - 1; k++) s_[k] = s_[k + 1];
   n_--;
   if (!save()) {
     for (int k = n_; k > i; k--) s_[k] = s_[k - 1];
-    Skill back;
-    back.trig = trig;
-    back.instr = instr;
-    back.st = st;
-    back.hits = hits;
     s_[i] = back;
     n_++;
     return "失败（盘满，退役未落盘，请稍后重试）";
@@ -525,19 +524,15 @@ std::string LaapSkills::abRetireCheck(int curTotalN, int curIdleN, int refuteStr
   }
   if (victim < 0) return "";
   std::string trig = s_[victim].trig, instr = s_[victim].instr;
+  Skill back = s_[victim];   // 整结构备份（2026-12-23 对抗审查 P2：回滚若重置 born/丢 hits，
+                             // 两条日检判据（3 天观察窗+hits≥3）都被自己关死=该技能长期豁免退役）
   for (int k = victim; k < n_ - 1; k++) s_[k] = s_[k + 1];
   n_--;
   if (!save()) {
     // 落盘失败：放回（下拍日检重试），不留痕不假装退役（审计修复）
     for (int k = n_; k > victim; k--) s_[k] = s_[k - 1];
-    Skill back;
-    back.trig = trig;
-    back.instr = instr;
     back.st = 1;   // 退化判据同样适用于转正技能；放回按试用态继续观察
-    back.ev = 0;
     back.rf = 2;   // 保持 rf≥2：下次日检 refuteStreak 判据仍可命中
-    back.born = (uint32_t)now;
-    back.baseTs = back.born;
     s_[victim] = back;
     n_++;
     return "";

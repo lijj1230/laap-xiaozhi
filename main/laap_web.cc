@@ -137,7 +137,7 @@ summary:hover{color:var(--fg)}
 .props{margin-top:10px;padding:10px 15px;border-left:2px solid var(--gold);background:rgba(200,178,139,.05);border-radius:0 10px 10px 0;font-size:13px;line-height:1.7}
 .props.dim{border-left-color:var(--line2);background:none;color:var(--faint)}
 /* ---- 人性化：触控目标 ≥36px、锚点滚动余量、按压反馈 ---- */
-.card{scroll-margin-top:14px}
+.card{scroll-margin-top:42px}
 button{padding:10px 18px}
 button.mini{padding:7px 14px}
 button:active{filter:brightness(.88);transform:translateY(1px)}
@@ -340,8 +340,10 @@ async function poll(){try{const s=JSON.parse(await j('/api/status'));renderStatu
 const NAV=[['nav-now','此刻'],['nav-goal','目标'],['nav-probe','探查'],['nav-episodes','记忆'],['nav-lore','技能'],['nav-cfg','配置'],['nav-fw','固件/重启']];
 $('navchips').innerHTML=NAV.map(function(n){return '<button class="ghost mini" onclick="goNav(\''+n[0]+'\')">'+n[1]+'</button>'}).join('');
 function goNav(id){document.getElementById(id).scrollIntoView({behavior:'smooth',block:'start'})}
-async function loadVol(){try{const v=JSON.parse(await j('/api/volume'));if(v.ok){$('vol').value=v.volume;$('volv').textContent=v.volume}}catch(e){}}
-function volPost(){j('/api/volume',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'volume='+$('vol').value}).then(function(r){return r.json()}).then(function(v){if(v.ok)$('volv').textContent=v.volume}).catch(function(){})}
+async function loadVol(){try{const v=JSON.parse(await j('/api/volume'));if(v.ok){$('vol').value=v.volume;$('vol').dataset.saved=v.volume;$('volv').textContent=v.volume;$('vol').disabled=false}else $('vol').disabled=true}catch(e){$('vol').disabled=true;$('volv').textContent='?'}}
+function volPost(){const old=+document.getElementById('vol').dataset.saved||+$('vol').value;
+ j('/api/volume',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'volume='+$('vol').value}).then(function(r){return r.json()}).then(function(v){
+  if(v.ok){$('volv').textContent=v.volume;$('vol').dataset.saved=v.volume}else{$('vol').value=old;$('volv').textContent=old}}).catch(function(){$('vol').value=old;$('volv').textContent=old})}
 async function rebootDev(){if(!confirm('重启设备？语音与面板将中断约 20 秒。'))return;
  $('otamsg').textContent='重启中…约 20 秒后自动恢复';try{await j('/api/reboot',{method:'POST'})}catch(e){}}
 async function loadCfg(){try{const c=JSON.parse(await j('/api/config'));let h='';
@@ -524,6 +526,7 @@ const PIN={};
   NET.rotY+=dx*.008;NET.rotX=Math.max(-1.25,Math.min(1.25,NET.rotX+dy*.006));px=e.clientX;py=e.clientY});
  const release=e=>{
   NET.pt.delete(e.pointerId);delete PIN[e.pointerId];
+  if(NET.pt.size===2){NET.pinD=pinchPair();NET.pinS=NET.scale}   // 对抗审查 P3：指组合变化后重算捏合基准，防缩放跳变
   if(NET.pt.size<2)NET.pinD=0;
   if(NET.pt.size===0){NET.drag=false;c.style.cursor='grab';
    if(NET.moved<6){   // 命中半径 24px（触屏友好）；同距优先更靠前的节点（z 小=近）
@@ -1039,16 +1042,30 @@ static esp_err_t h_volume(httpd_req_t* req) {
     snprintf(buf, sizeof(buf), "{\"ok\":true,\"volume\":%d}", codec->output_volume());
     return send_json(req, std::string(buf));
   }
-  char v[12] = {0};
-  if (!url_get(req, "volume", v, sizeof(v)))
+  int target = -1;
+  // 2026-12-23 对抗审查 P1（真根因）：此前用 url_get 解析——它只读 URI 查询串，
+  // 而前端把 volume 放在 POST body 里 → 参数恒解析失败 → 音量从未写成功过
+  //（"调了音量刷新回原值"）。按 body 解析（h_cfg_post 同款模式）。
+  {
+    char buf[64] = {0};
+    int len = 0;
+    int remaining = req->content_len;
+    if (remaining > (int)sizeof(buf) - 1) remaining = (int)sizeof(buf) - 1;
+    while (len < remaining) {
+      int r = httpd_req_recv(req, buf + len, remaining - len);
+      if (r <= 0) break;
+      len += r;
+    }
+    drain_body(req, len);
+    buf[len > 0 ? len : 0] = 0;
+    char v[12] = {0};
+    if (httpd_query_key_value(buf, "volume", v, sizeof(v)) == ESP_OK && v[0]) target = atoi(v);
+  }
+  if (target < 0)
     return send_json(req, "{\"ok\":false,\"msg\":\"缺少 volume 参数\"}");
-  int vol = atoi(v);
-  if (vol < 0) vol = 0;
-  if (vol > 100) vol = 100;
-  int target = vol;
+  if (target > 100) target = 100;
   // 必须按值捕获 codec 指针：Schedule 是延迟执行（主循环下一轮才跑 lambda），
-  // 按引用捕获栈上局部变量=执行时悬垂——SetOutputVolume 写到垃圾指针上，
-  // 实测"面板调音量刷新后回原值"（2026-12-23 用户抓到）
+  // 按引用捕获栈上局部变量=执行时悬垂（2026-12-22 复核确认的次级隐患）
   Application::GetInstance().Schedule([codec, target]() { codec->SetOutputVolume(target); });
   char buf[40];
   snprintf(buf, sizeof(buf), "{\"ok\":true,\"volume\":%d}", target);
@@ -1072,8 +1089,9 @@ static void web_task(void*) {
   }
   httpd_config_t conf = HTTPD_DEFAULT_CONFIG();
   conf.server_port = 8080;        // 80 留给配网模式（WifiConfigurationAp）
-  conf.max_uri_handlers = 21;     // 路由表 20 条 + 余量 1——曾配 14 静默丢 /api/ota（P0 教训），
-                                  // 2026-12-23 v2.9.3 新增 volume×2/reboot；加路由先核此数
+  conf.max_uri_handlers = 24;     // 对抗审查 P2：实测路由 21 条（config/ins_token/snapshots/
+                                  // volume 各 GET+POST 分立计数），此前 max=21 余量为 0——
+                                  // 加路由必静默丢失（历史 P0）。现余量 3，且注册循环检查返回值
   conf.stack_size = 12288;   // OTA 流式写 + TLS 深调用路径余量（8192 曾贴顶，审计 P2）
   conf.lru_purge_enable = true;
   if (httpd_start(&s_server, &conf) != ESP_OK) {
@@ -1104,7 +1122,10 @@ static void web_task(void*) {
       {.uri = "/api/volume", .method = HTTP_POST, .handler = h_volume},
       {.uri = "/api/reboot", .method = HTTP_POST, .handler = h_reboot},
   };
-  for (auto& r : routes) httpd_register_uri_handler(s_server, &r);
+  for (auto& r : routes) {
+    if (httpd_register_uri_handler(s_server, &r) != ESP_OK)
+      ESP_LOGE(TAG, "路由注册失败：%s（max_uri_handlers 溢出？）", r.uri);   // 防静默丢路由（历史 P0 模式）
+  }
   ESP_LOGI(TAG, "LAAP 面板就绪：http://%s:8080",
            WifiManager::GetInstance().GetIpAddress().c_str());
   vTaskDelete(nullptr);

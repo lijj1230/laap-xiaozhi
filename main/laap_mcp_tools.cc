@@ -94,19 +94,23 @@ static int gitee_put_file(const std::string& path, const std::string& md,
   int be = mbedtls_base64_encode((unsigned char*)b64, b64Cap, &b64Len,
                                  (const unsigned char*)md.data(), md.size());
   if (be != 0) { free(b64); *resultOut = "未上传：内容编码失败。"; return -2; }
-  std::string post = std::string("{\"access_token\":\"") + tok +
+  std::string post = std::string("{\"access_token\":\"") + laap::json_escape(tok) +
                      "\",\"content\":\"" + std::string(b64, b64Len) +
                      "\",\"message\":\"" + laap::json_escape(commitMsg) +
                      "\",\"branch\":\"master\"}";
   free(b64);
+  // 2026-12-23 对抗审查 P0：原 conf.url = (字面量+path).c_str() 挂的是语句级临时
+  // string 的指针——init 读已释放内存（TLSF free 覆写前 8B），URL 解析几乎必然
+  // 失败 → Gitee 上传全灭且报误导性"内存紧张"。urlBuf 必须活到 cleanup 之后
+  std::string urlBuf = "https://gitee.com/api/v5/repos/lijj1230/laap-ota/contents/" + path;
   esp_http_client_config_t conf = {};
-  conf.url = ("https://gitee.com/api/v5/repos/lijj1230/laap-ota/contents/" + path).c_str();
+  conf.url = urlBuf.c_str();
   conf.timeout_ms = 8000;
   conf.buffer_size = 2048;
   conf.buffer_size_tx = 3072;
   conf.crt_bundle_attach = esp_crt_bundle_attach;
   esp_http_client_handle_t hc = esp_http_client_init(&conf);
-  if (hc == nullptr) { *resultOut = "未上传：HTTP 客户端初始化失败（内存紧张）。"; return -2; }
+  if (hc == nullptr) { *resultOut = "未上传：HTTP 客户端初始化失败。"; return -2; }
   esp_http_client_set_method(hc, HTTP_METHOD_POST);
   esp_http_client_set_header(hc, "Content-Type", "application/json;charset=UTF-8");
   int status = -1;
@@ -119,7 +123,8 @@ static int gitee_put_file(const std::string& path, const std::string& md,
     resp[n > 0 ? n : 0] = 0;
     if (status == 201) {
       *resultOut = "OK " + path;
-    } else if (status == 409 || strstr(resp, "already exists") != nullptr) {
+    } else if (status == 409) {   // 对抗审查 P3：body 截断处的 "already exists" strstr
+                                  // 兜底不可靠，冲突判定只信状态码
       *resultOut = "CONFLICT";
     } else if (status == 401) {
       *resultOut = "未上传：Gitee 令牌无效或过期——请主人在面板更新令牌。";
@@ -148,8 +153,13 @@ static std::string gitee_upload_insight(const std::string& titleRaw,
   std::string title = laap::utf8_cut(laap::sanitize_utf8(titleRaw), 60);
   std::string body = laap::utf8_cut(laap::sanitize_utf8(bodyRaw), 400);
   if (title.size() < 6 || body.size() < 12)
-    return "未上传：标题和正文都要写成完整的句子（标题≥2字、正文≥4字）。";
-  std::string hash = std::to_string(fnv1a(title + "\x1F" + body));
+    return "未上传：标题和正文太短了（标题至少 2 个汉字、正文至少 4 个汉字）。";
+  // 对抗审查 P3：\x1F 分隔符可被内容伪造（title="t\x1F"+body="x" 与 title="t"+body="\x1Fx"
+  // 同 hash → 真实提案被误判重复）。sanitize 保留控制字符，这里剔除后再拼
+  std::string ht = title, hb = body;
+  for (size_t p = 0; (p = ht.find('\x1F', p)) != std::string::npos;) ht.erase(p, 1);
+  for (size_t p = 0; (p = hb.find('\x1F', p)) != std::string::npos;) hb.erase(p, 1);
+  std::string hash = std::to_string(fnv1a(ht + "\x1F" + hb));
   if (hash == s_upLastHash)
     return "未上传：与上一条内容相同，不要重复上传。";
   // 组 markdown（+设备元信息，主人收割时知道来源）
@@ -203,10 +213,13 @@ static std::string gitee_upload_crash_log() {
            tv.tm_hour, tv.tm_min, tv.tm_sec);
   char head[192];
   snprintf(head, sizeof(head),
-           "# 设备故障日志\n\n- 固件: %s\n- 世代: G%u\n- 上传时间: %lu\n\n```\n",
+           "# 设备故障日志\n\n- 固件: %s\n- 世代: G%u\n- 上传时间: %lu\n\n````\n",
            esp_app_get_description()->version, (unsigned)laap::mind.generation(),
            (unsigned long)nowT);
-  std::string md = std::string(head) + log + "\n```\n";
+  // 对抗审查 P3：日志内容含 ``` 会击穿 markdown 围栏——四反引号包裹
+  std::string safeLog = log;
+  for (size_t p = 0; (p = safeLog.find("```", p)) != std::string::npos;) safeLog.replace(p, 3, "`` `");
+  std::string md = std::string(head) + safeLog + "\n````\n";
   std::string result;
   int status = gitee_put_file(fname, md, "crash log from device", &result);
   if (result == "CONFLICT") result = "未上传：文件名冲突（同秒重复），稍后再试。";
@@ -477,7 +490,7 @@ void laap_register_consciousness_tools() {
                         size_t sl = strnlen((const char*)ap.ssid, sizeof(ap.ssid));
                         memcpy(ssid, ap.ssid, sl < sizeof(ssid) - 1 ? sl : sizeof(ssid) - 1);
                     }
-                    char out[320];
+                    char out[384];
                     snprintf(out, sizeof(out),
                              "{\"online\":true,\"ip\":\"%s\",\"panel\":\"http://%s:8080\","
                              "\"wifi\":\"%s\",\"rssi\":%d,\"fw\":\"%s\",\"uptime_min\":%ld}",
@@ -786,7 +799,7 @@ void laap_register_consciousness_tools() {
                 }
                 vTaskDelete(nullptr);
             };
-            if (xTaskCreate(upgrade_task, "laap_ota_up", 8192, nullptr, 1, nullptr) != pdPASS) {
+            if (xTaskCreate(upgrade_task, "laap_ota_up", 16384, nullptr, 1, nullptr) != pdPASS) {
                 s_otaBusy = false;
                 return std::string("（升级任务创建失败——内存紧张，稍后再试）");
             }
@@ -795,5 +808,5 @@ void laap_register_consciousness_tools() {
         });
     if (ota_tool != nullptr) ota_tool->set_run_off_main(true);
 
-    ESP_LOGI(TAG, "意识 MCP 工具已注册（17 个）");
+    ESP_LOGI(TAG, "意识 MCP 工具已注册（23 个）");
 }

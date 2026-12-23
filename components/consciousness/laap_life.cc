@@ -122,8 +122,10 @@ static int s_smFailStreak = 0;            // 连续魂会空转次数：≥2 时
 static std::string s_councilLine;         // 最近一次魂议结论（快照可读）
 
 // ---- P1-1/P1-2 元认知统计（MUSE-lite：历史统计外化，非自报；RAM 近期语义）----
-static uint32_t s_smTotal = 0;            // 目标工作会话总数（结算口径）
-static uint32_t s_smIdleN = 0;            // 其中空转数
+// atomic（审查 B-P3）：写点在 life 循环，但 metacog_line/judgeCandidate（judge_skill
+// 工具）读点在协议/web 任务——裸 uint32 跨核读撕裂风险（xtensa 32 位 atomic 无锁零开销）
+static std::atomic<uint32_t> s_smTotal{0};   // 目标工作会话总数（结算口径）
+static std::atomic<uint32_t> s_smIdleN{0};   // 其中空转数
 static int s_refuteStreak = 0;            // 教训被连续反证次数（≥2=在用错误经验自改）
 
 static std::string metacog_line() {
@@ -455,13 +457,18 @@ std::string life_judge_skill(int idx, bool good) {
   laapSnapMake("skills", true);   // P0-3：技能写入点先强制快照
   std::string out = skills.judgeCandidate(idx, good, (int)s_smTotal, (int)s_smIdleN);
   if (out.empty()) return "未受理：候选序号无效（get_status 的 skill_props 里没有这一条）。";
-  if (out.rfind("拒", 0) == 0 || out.rfind("失败", 0) == 0) return out;   // 拒绝/失败：不带新留痕
+  // 对抗审查 P1b：查重丢弃（"弃（主表已有同触发词）"）不是回放裁决，不落"回放验证"
+  // 痕（记忆溯源失真）；"转试用"串现带触发词尾缀，前缀判定
+  if (out.rfind("拒", 0) == 0 || out.rfind("失败", 0) == 0 || out.rfind("弃", 0) == 0) return out;
+  // 对抗审查 P1：留痕串必须是 importance_of 白名单的精确前缀（【技能转正】/【技能退役】）——
+  // "·试用"变体不被命中，里程碑会被打成 X 噪音（不进召回+加速丢失）。说明移到括号外
   std::string line = (out.rfind("转试用", 0) == 0)
-      ? "【技能转正·试用】回放验证通过，进入试用期（目标会话写回 2 次即转正）"
-      : "【技能退役·候选】回放验证未通过，候选已弃";
+      ? "【技能转正】回放验证通过，进入试用期（目标会话写回 2 次即转正）"
+      : "【技能退役】回放验证未通过，候选已弃";
   memory.logEvent("event", line);
-  return out == "转试用" ? "已进入试用期。之后它会随真实使用接受结算与指标监控。"
-                         : "已弃。不要重复提案同样的做法。";
+  // 对抗审查 P2：候选区清理失败的警示串带后缀，全等判定会误报"已弃"（实际已进试用）
+  return out.rfind("转试用", 0) == 0 ? "已进入试用期。之后它会随真实使用接受结算与指标监控。"
+                                     : "已弃。不要重复提案同样的做法。";
 }
 
 // 主人/面板手动退役（自生技能的最终控制权在主人手里）
@@ -1724,6 +1731,7 @@ static void crashlog_append(const std::string& line) {
 }
 
 std::string life_crash_log_read(int maxBytes) {
+  if (maxBytes <= 0) return "";   // 对抗审查 P3：substr(size()-负数) 在 -fno-exceptions 下 abort
   std::string all;
   if (!laap::fs_read("/mem/crashlog.txt", all)) return "";
   if ((int)all.size() <= maxBytes) return all;

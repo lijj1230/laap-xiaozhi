@@ -30,6 +30,14 @@ public:
   std::string hit(const std::string& userText);
   void clear();
 
+  // 快照恢复后调用：置脏下次访问重读盘（对抗审查 P2-5——loaded_ 不失效时
+  // RAM 旧表会在下次 save() 时把恢复静默撤销，"后悔药"变假药）
+  void invalidateCache() {
+    std::lock_guard<std::mutex> g(mux_);
+    loaded_ = false;
+    propsLoaded_ = false;
+  }
+
   // ---- C4 自生技能闭环 ----
   // 云 LLM 提案入候选区（≤3 条，同触发词任意处=拒）。errOut 回填拒绝原因
   //（云端拿到明确句子才会停止重复调用——add_intent 同教训）

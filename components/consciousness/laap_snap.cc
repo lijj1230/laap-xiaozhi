@@ -1,10 +1,12 @@
 #include "laap_snap.h"
 #include "laap_fs.h"
 #include "laap_memory.h"   // 恢复后 memory.onRestored() 对齐 RAM 计数
+#include "laap_skills.h"   // 恢复 skills 后 invalidateCache()（RAM 旧表不得覆盖恢复结果）
 #include <cstring>
 #include <cstdio>
 #include <ctime>
 #include <atomic>
+#include <mutex>
 #include <esp_log.h>
 
 static const char* TAG = "laap_snap";
@@ -65,6 +67,8 @@ static std::string snapPath(const char* name, int ver) {
 }
 
 bool laapSnapMake(const char* name, bool force) {
+  static std::mutex s_snapMux;   // 对抗审查 P3：心跳 case7 与 httpd/协议任务调用点并发
+  std::lock_guard<std::mutex> g(s_snapMux);   // 时 tmp 路径互踩损快照链（低频操作，代价可忽略）
   const SnapEntry* e = findEntry(name);
   if (e == nullptr || !dirReady()) return false;
   if (!fs_exists(e->path)) return false;          // 源文件还没有（首次启动）→ 没什么可拍
@@ -159,7 +163,8 @@ bool laapSnapRestore(const char* name, int ver) {
     fs_rename(prePath + ".tmp", prePath);
   }
   memory.onRestored();   // 恢复后对齐 RAM 计数（工作环下次 reload 时重建）
-  ESP_LOGI(TAG, "%s 已恢复到第 %d 版（原状态在 .pre）", name, ver);
+  if (std::string(name) == "skills") skills.invalidateCache();   // 对抗审查 P2-5：RAM 旧表
+  ESP_LOGI(TAG, "%s 已恢复到第 %d 版（原状态在 .pre）", name, ver);   // 不失效=下次 save 把恢复撤销
   return true;
 }
 
