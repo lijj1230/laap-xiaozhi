@@ -1046,7 +1046,10 @@ static esp_err_t h_volume(httpd_req_t* req) {
   if (vol < 0) vol = 0;
   if (vol > 100) vol = 100;
   int target = vol;
-  Application::GetInstance().Schedule([&codec, target]() { codec->SetOutputVolume(target); });
+  // 必须按值捕获 codec 指针：Schedule 是延迟执行（主循环下一轮才跑 lambda），
+  // 按引用捕获栈上局部变量=执行时悬垂——SetOutputVolume 写到垃圾指针上，
+  // 实测"面板调音量刷新后回原值"（2026-12-23 用户抓到）
+  Application::GetInstance().Schedule([codec, target]() { codec->SetOutputVolume(target); });
   char buf[40];
   snprintf(buf, sizeof(buf), "{\"ok\":true,\"volume\":%d}", target);
   return send_json(req, std::string(buf));
