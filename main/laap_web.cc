@@ -190,7 +190,12 @@ input[type=range]{padding:0}
  <div class="actions" style="margin-top:0"><button class="ghost mini" id="vbtn" onclick="toggleView()">列表</button><button class="ghost mini" onclick="loadChat()">刷新</button><span class="hint" id="gstat"></span></div>
  <div id="gwrap" style="display:block;position:relative">
   <canvas id="net" style="width:100%;height:420px;display:block;cursor:grab;touch-action:pan-y"></canvas>
-  <div class="hint" style="position:absolute;left:12px;bottom:10px;pointer-events:none">拖拽旋转 · 滚轮缩放 · 点节点看原文</div>
+  <div style="position:absolute;right:10px;top:10px;display:flex;gap:6px">
+   <button class="ghost mini" onclick="zoomNet(1.3)">+</button>
+   <button class="ghost mini" onclick="zoomNet(.77)">−</button>
+   <button class="ghost mini" onclick="resetNet()">复位</button>
+  </div>
+  <div class="hint" style="position:absolute;left:12px;bottom:10px;pointer-events:none">拖拽旋转 · 双指捏合/滚轮缩放 · 点节点看原文（点空白取消）</div>
  </div>
  <div id="gsel" style="display:none;margin-top:10px;padding:10px 14px;border-left:2px solid var(--mist);background:rgba(139,164,189,.06);border-radius:0 10px 10px 0;font-size:13px;line-height:1.75"></div>
  <pre id="chat" style="display:none"></pre></section>
@@ -383,7 +388,8 @@ async function loadChat(){try{const t=JSON.parse(await j('/api/chat?n=120')).tex
  buildNet(t)}catch(e){}}
 // ---- 记忆星图（伪 3D 力导向：节点=记忆条，边=同目标链 + 正文 bigram 相似） ----
 const ROLEC={user:'#8ba4bd',aris:'#c09d99',event:'#c8b28b'};
-let NET={nodes:[],links:[],rotY:.5,rotX:-.22,scale:1,vel:.0035,drag:false,moved:0,sel:-1,raf:0};
+let NET={nodes:[],links:[],rotY:.5,rotX:-.22,scale:1,vel:.0035,drag:false,moved:0,sel:-1,raf:0,tick:0,
+ pt:new Set(),pinD:0,pinS:1,vis:false};
 function gramsOf(t){const g=new Set,s=(t||'').replace(/[^\u4e00-\u9fa5A-Za-z0-9]+/g,'');for(let i=0;i<s.length-1;i++)g.add(s.substr(i,2));return g}
 function covG(a,b){let h=0;for(const x of a)if(b.has(x))h++;return h/(a.size||1)}
 function buildNet(raw){
@@ -412,8 +418,17 @@ function buildNet(raw){
  for(const e of links){ns[e[0]].deg++;ns[e[1]].deg++}
  NET.nodes=ns;NET.links=links;NET.sel=-1;
  $('gstat').textContent=N+' 节点 · '+links.length+' 连线（目标线 + 相似线）';
- if($('gwrap').style.display!=='none'&&!NET.raf)NET.raf=requestAnimationFrame(draw);
+ // 预热 90 次力导向再首帧：开图即见舒展后的网络，不再从一团慢慢散开
+ for(let i=0;i<90;i++)physics();
+ netWake();
 }
+function netWake(){   // 只在画布可见时跑动画（滚出视口/切列表即停，省电不空转）
+ const w=$('gwrap');
+ if(!w||w.style.display==='none'||NET.vis){return}
+ NET.vis=true;
+ if(!NET.raf)NET.raf=requestAnimationFrame(draw);
+}
+function netSleep(){NET.vis=false;if(NET.raf){cancelAnimationFrame(NET.raf);NET.raf=0}}
 function physics(){
  const ns=NET.nodes,L=NET.links,N=ns.length;
  if(N<2)return;
@@ -436,8 +451,8 @@ function draw(){
  const ctx=c.getContext('2d'),W=c.clientWidth||640,H=c.clientHeight||420,dpr=window.devicePixelRatio||1;
  if(c.width!==Math.round(W*dpr)||c.height!==Math.round(H*dpr)){c.width=Math.round(W*dpr);c.height=Math.round(H*dpr)}
  ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,W,H);
- physics();
- if(!NET.drag)NET.rotY+=NET.vel;
+ if((NET.tick++&1)===0)physics();   // 力导向隔帧算（视觉无差，O(N²) 减半）
+ if(!NET.drag&&NET.pt.size===0&&NET.sel<0)NET.rotY+=NET.vel;   // 选中/交互时停转：点击目标不再漂移
  const cy=Math.cos(NET.rotY),sy=Math.sin(NET.rotY),cx=Math.cos(NET.rotX),sx=Math.sin(NET.rotX);
  const sc=NET.scale*Math.min(W,H)/430;
  let maxT=0;for(const n of NET.nodes)if(n.t>maxT)maxT=n.t;
@@ -474,7 +489,7 @@ function draw(){
   if(k===NET.sel){ctx.globalAlpha=1;ctx.strokeStyle='#e6e3db';ctx.beginPath();ctx.arc(n.px,n.py,r+4.5,0,6.2832);ctx.stroke()}
   ctx.globalAlpha=1;
  }
- NET.raf=requestAnimationFrame(draw);
+ if(NET.vis)NET.raf=requestAnimationFrame(draw);else NET.raf=0;
 }
 function agoStr(t){const s=Math.max(0,(Date.now()/1000|0)-t);
  if(s<3600)return Math.max(1,s/60|0)+' 分钟前';if(s<86400)return(s/3600|0)+' 小时前';return(s/86400|0)+' 天前'}
@@ -489,25 +504,50 @@ function showSel(){
   +'<br>'+esc(n.x);
  g.style.display='block';
 }
+const PIN={};
 (function bindNet(){
  const c=$('net');let px=0,py=0;
- c.addEventListener('pointerdown',e=>{NET.drag=true;NET.moved=0;px=e.clientX;py=e.clientY;c.setPointerCapture(e.pointerId);c.style.cursor='grabbing'});
- c.addEventListener('pointermove',e=>{if(!NET.drag)return;
+ const pinchPair=()=>{const a=[...NET.pt.values()].map(id=>PIN[id]);
+  return a.length===2&&a[0]&&a[1]?Math.hypot(a[0].x-a[1].x,a[0].y-a[1].y):0};
+ c.addEventListener('pointerdown',e=>{
+  c.setPointerCapture(e.pointerId);
+  NET.pt.add(e.pointerId);PIN[e.pointerId]={x:e.clientX,y:e.clientY};
+  if(NET.pt.size===1){NET.drag=true;NET.moved=0;px=e.clientX;py=e.clientY;c.style.cursor='grabbing'}
+  else if(NET.pt.size===2){NET.drag=false;NET.moved=99;NET.pinD=pinchPair();NET.pinS=NET.scale}
+ });
+ c.addEventListener('pointermove',e=>{
+  if(PIN[e.pointerId]){PIN[e.pointerId].x=e.clientX;PIN[e.pointerId].y=e.clientY}
+  if(NET.pt.size===2){   // 双指捏合缩放（手机主缩放路径）
+   const d=pinchPair();if(d>0&&NET.pinD>0)NET.scale=Math.max(.3,Math.min(3.5,NET.pinS*d/NET.pinD));return}
+  if(!NET.drag)return;
   const dx=e.clientX-px,dy=e.clientY-py;NET.moved+=Math.abs(dx)+Math.abs(dy);
   NET.rotY+=dx*.008;NET.rotX=Math.max(-1.25,Math.min(1.25,NET.rotX+dy*.006));px=e.clientX;py=e.clientY});
- c.addEventListener('pointerup',e=>{NET.drag=false;c.style.cursor='grab';
-  if(NET.moved<6){const r=c.getBoundingClientRect();let best=-1,bd=16;
-   NET.nodes.forEach((n,k)=>{const d=Math.hypot(n.px-(e.clientX-r.left),n.py-(e.clientY-r.top));if(d<bd){bd=d;best=k}});
-   NET.sel=best;showSel()}});
- c.addEventListener('pointercancel',()=>{NET.drag=false;c.style.cursor='grab'});
- c.addEventListener('wheel',e=>{e.preventDefault();NET.scale=Math.max(.4,Math.min(2.6,NET.scale*(e.deltaY<0?1.12:.89)))},{passive:false});
+ const release=e=>{
+  NET.pt.delete(e.pointerId);delete PIN[e.pointerId];
+  if(NET.pt.size<2)NET.pinD=0;
+  if(NET.pt.size===0){NET.drag=false;c.style.cursor='grab';
+   if(NET.moved<6){   // 命中半径 24px（触屏友好）；同距优先更靠前的节点（z 小=近）
+    const r=c.getBoundingClientRect();let best=-1,bd=24;
+    NET.nodes.forEach((n,k)=>{const d=Math.hypot(n.px-(e.clientX-r.left),n.py-(e.clientY-r.top))-(-n.pz)*3;
+     if(d<bd){bd=d;best=k}});
+    NET.sel=best;showSel()}}
+  else if(NET.pt.size===1){const a=[...NET.pt.values()][0],p=PIN[a];
+   if(p){NET.drag=true;NET.moved=99;px=p.x;py=p.y}}};
+ c.addEventListener('pointerup',release);
+ c.addEventListener('pointercancel',release);
+ c.addEventListener('wheel',e=>{e.preventDefault();NET.scale=Math.max(.3,Math.min(3.5,NET.scale*(e.deltaY<0?1.12:.89)))},{passive:false});
+ // 滚出视口即暂停动画（省电；回来自动续）
+ if('IntersectionObserver' in window){
+  new IntersectionObserver(es=>{es[0].isIntersecting?netWake():netSleep()},{threshold:.05}).observe($('gwrap'));
+ }
 })();
+function zoomNet(f){NET.scale=Math.max(.3,Math.min(3.5,NET.scale*f))}
+function resetNet(){NET.scale=1;NET.rotX=-.22;NET.sel=-1;showSel()}
 function toggleView(){const on=$('gwrap').style.display==='none';
  $('gwrap').style.display=on?'block':'none';
  $('chat').style.display=on?'none':'block';
  $('vbtn').textContent=on?'列表':'星图';
- if(on&&!NET.raf)NET.raf=requestAnimationFrame(draw);
- if(!on&&NET.raf){cancelAnimationFrame(NET.raf);NET.raf=0}}
+ on?netWake():netSleep()}
 async function loadPrompt(){try{$('prompt').textContent=JSON.parse(await j('/api/prompt')).text||'（还没有教过技能/规则）'}catch(e){}}
 async function postRules(){const t=$('rtext').value;if(!t.trim()){$('rmsg').textContent='先填规则文本';return}
  try{const r=JSON.parse(await j('/api/rules',{method:'POST',headers:{'Content-Type':'text/plain'},body:t}));
