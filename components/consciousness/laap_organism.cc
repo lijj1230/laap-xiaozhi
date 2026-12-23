@@ -56,7 +56,11 @@ bool Organism::loadState() {
   std::string hexs = c.substr(b3 + 1);
   if (hexs.size() < (size_t)(GENOME * 2)) return false;
   auto nib = [](char ch) -> int {
-    return (ch >= '0' && ch <= '9') ? ch - '0' : (ch | 0x20) - 'a' + 10;
+    // 审查 C-P3：(ch|0x20) 会把 '@'(0x40)/'`'(0x60) 折进 'a' 区算出 9（范围检查拦不住）——
+    // 损坏谱系被静默接受。显式限定 ['a','f']
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    char lc = ch | 0x20;
+    return (lc >= 'a' && lc <= 'f') ? lc - 'a' + 10 : -1;
   };
   for (int i = 0; i < GENOME; i++) {
     int hi = nib(hexs[i * 2]), lo = nib(hexs[i * 2 + 1]);

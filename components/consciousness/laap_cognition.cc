@@ -156,7 +156,9 @@ void Cognition::tick(float dtMin) {
   if (rssiDb == 0 || rssiDb > -70) n_.security -= 0.004f * dtMin;
   if (rssiDb != 0 && rssiDb < -80) n_.security += 0.02f * dtMin;
   if (motionLevel > 0.3f) n_.curiosity -= 0.02f * dtMin;
-  if (aloneMin > 30) n_.social += 0.010f * dtMin * (1.0f - n_.social);
+  // 审查 C-P3：长独处回补同 quiet 一样要有 lastUserMs!=0 哨兵——开机无人 30 分钟
+  // 也会让 social 爬到 Lonely 阈值触发自发表达，而此刻设备只是"刚重启"
+  if (lastUserMs != 0 && aloneMin > 30) n_.social += 0.010f * dtMin * (1.0f - n_.social);
 
   pleasure_ += (0.5f - pleasure_) * 0.02f * dtMin;
   if (letdown > 0) { letdown -= 0.006f * dtMin; if (letdown < 0) letdown = 0; }
@@ -396,7 +398,10 @@ bool Cognition::addIntent(const std::string& text, uint32_t ts) {
   }
   Goal gr;
   gr.text = t;
-  gr.born = ts ? ts : (uint32_t)time(nullptr);
+  // 审查 C-P3：时钟未同步时 born 置 0（与提案区 :609 的 ts=0"不按时间过期"对齐）
+  // ——born≈开机秒数会在 NTP 同步后被首次日检判"14 天没推进"秒降受阻、次日放手，
+  // 主人刚确认的新目标两天内消失
+  gr.born = (ts > 1700000000u) ? ts : 0;
   gr.status = GST_ACTIVE;
   goals_[goalN_++] = gr;
   saveGoals();
@@ -417,11 +422,15 @@ void Cognition::dropStaleIntents(uint32_t nowTs) {
   for (int i = goalN_ - 1; i >= 0; i--) {
     Goal& gr = goals_[i];
     if (gr.status == GST_DONE) {
-      if (nowTs > gr.born + 3UL * 86400UL) dropIntent(i);   // 完结留 3 天供查看
+      // 审查 C-P2：锚完结时刻（lastWorked 在 case3 done 时被盖上）而非 born——
+      // 老目标（诞生数周后才完成）按 born 算会完成当天即被清除，"留 3 天"名存实亡
+      uint32_t ref = gr.lastWorked ? gr.lastWorked : gr.born;
+      if (nowTs > ref + 3UL * 86400UL) dropIntent(i);   // 完结留 3 天供查看
       continue;
     }
     // 活跃 14 天没推进 → 受阻；受阻 21 天 → 出表（情景记忆留告别痕，不是静默消失）
     uint32_t ref = gr.lastWorked ? gr.lastWorked : gr.born;
+    if (ref == 0) continue;   // 时钟未同步期入板且从未推进（born=0）：时间不可考不判过期
     if (gr.status == GST_ACTIVE && nowTs > ref + 14UL * 86400UL) {
       gr.status = GST_BLOCKED;
       goalAgingLog_ += "【目标受阻】「" + gr.text + "」14 天没推进，先放一放。\n";

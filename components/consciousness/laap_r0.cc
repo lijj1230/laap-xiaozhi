@@ -54,6 +54,8 @@ bool LaapR0::loadState() {
   uint32_t st; memcpy(&st, p + o, 4); o += 4;
   float ro; memcpy(&ro, p + o, 4); o += 4;
   auto fin = [](float v) { return std::isfinite(v) && v > -1e3f && v < 1e3f; };
+  if (!fin(ro)) { free(p); return false; }   // 审查 C-P3：roll 与状态字段同标准校验，
+                                             // 毒值随 blob 持久化往返，接上消费者即毒源
   float h[N], xPrev[NI], pred[NI], wOut[NI][OUT];
   bool ok = true;
   for (int i = 0; i < N && ok; i++) { float v; memcpy(&v, p + o, 4); o += 4; if (!fin(v)) ok = false; h[i] = v; }

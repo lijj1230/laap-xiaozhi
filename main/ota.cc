@@ -58,19 +58,25 @@ std::unique_ptr<Http> Ota::SetupHttp() {
     auto& board = Board::GetInstance();
     auto network = board.GetNetwork();
     auto http = network->CreateHttp(0);
+    ApplyHeaders(http.get());
+    return http;
+}
+
+// 审查 E-P3：esp-ml307 的 HttpClient::Open 发送成功后会 headers_.clear()——
+// FollowRedirects 每跳 Close+Open 换 URL 时必须重放全部头，否则第二跳起
+// Device-Id/UA/Accept-Language 全丢（目标有 UA 过滤时 403，升级链路整段失效）
+void Ota::ApplyHeaders(Http* http) {
+    auto& board = Board::GetInstance();
     auto user_agent = SystemInfo::GetUserAgent();
     http->SetHeader("Activation-Version", has_serial_number_ ? "2" : "1");
     http->SetHeader("Device-Id", SystemInfo::GetMacAddress().c_str());
     http->SetHeader("Client-Id", board.GetUuid());
     if (has_serial_number_) {
         http->SetHeader("Serial-Number", serial_number_.c_str());
-        ESP_LOGI(TAG, "Setup HTTP, User-Agent: %s, Serial-Number: %s", user_agent.c_str(), serial_number_.c_str());
     }
     http->SetHeader("User-Agent", user_agent);
     http->SetHeader("Accept-Language", Lang::CODE);
     http->SetHeader("Content-Type", "application/json");
-
-    return http;
 }
 
 /* 
@@ -83,7 +89,8 @@ std::unique_ptr<Http> Ota::SetupHttp() {
 // raw 直链是 302→签名 CDN（raw.giteeusercontent.com）。Location 相对路径按当前
 // URL 的 origin 补全；url 参数被更新为最终地址（静态版本源 + bin 下载共用，2026-12-21）
 static NetworkResult<> FollowRedirects(Http* http, const std::string& method,
-                                       std::string& url) {
+                                       std::string& url,
+                                       const std::function<void(Http*)>& reheaders = nullptr) {
     for (int hop = 0; hop < 3; hop++) {
         auto sc = http->GetStatusCode();
         if (!sc) return std::unexpected(sc.error());
@@ -111,6 +118,7 @@ static NetworkResult<> FollowRedirects(Http* http, const std::string& method,
         url = loc;
         http->Close();
         if (auto opened = http->Open(method, url); !opened) return opened;
+        if (reheaders) reheaders(http);   // 审查 E-P3：Open 会 headers_.clear()，重放
     }
     return {};   // 跟满 3 跳：按最终响应处理（状态码由调用方判）
 }
@@ -124,7 +132,8 @@ NetworkResult<> Ota::CheckVersionStatic() {
     if (auto opened = http->Open("GET", url); !opened) {
         return opened;
     }
-    if (auto r = FollowRedirects(http.get(), "GET", url); !r) return r;
+    if (auto r = FollowRedirects(http.get(), "GET", url,
+                                 [this](Http* h) { ApplyHeaders(h); }); !r) return r;
     auto status_code = http->GetStatusCode();
     if (!status_code) return std::unexpected(status_code.error());
     if (*status_code != 200) {
@@ -133,17 +142,13 @@ NetworkResult<> Ota::CheckVersionStatic() {
     }
     // 版本描述 json 只有几十字节，而 ReadAll 会按 Content-Length 预分配内存：
     // 静态源异常返回超大长度时，开机自动检查路径上 malloc 失败即 abort
-    //（本工程 -fno-exceptions）——先查长度，超 64KB 直接判失败（P1，2026-12-21）
+    //（本工程 -fno-exceptions）——统一分块循环读 + 64KB 硬顶（审查 E-P3：
+    // 此前只拦"声明的"超长，声明 100B 实流 10MB 的 ReadAll 照样把堆吃干）
     constexpr size_t kMaxVersionJson = 64 * 1024;
-    size_t body_len = http->GetBodyLength();
-    if (body_len > kMaxVersionJson) {
-        ESP_LOGE(TAG, "版本源响应异常过大（%u KB），拒绝拉取", (unsigned)(body_len / 1024));
-        http->Close();
-        return std::unexpected(NetworkError::ProtocolError());
-    }
     std::string data;
-    if (body_len == 0) {
-        // chunked（拿不到长度）：ReadAll 会无界增长，改分块循环读 + 同一硬上限
+    {
+        // 审查 E-P3：非 chunked 分支的 ReadAll 按声明长度预分配但实际读取不截断——
+        // 声明 100B 却流式发 10MB 时照样把堆吃干。统一走分块循环读+硬顶
         std::string buf(1024, '\0');
         while (data.size() < kMaxVersionJson) {
             auto ret = http->Read(buf.data(), buf.size());
@@ -151,13 +156,11 @@ NetworkResult<> Ota::CheckVersionStatic() {
             data.append(buf.data(), *ret);
         }
         if (data.size() >= kMaxVersionJson) {
-            ESP_LOGE(TAG, "版本源响应异常过大（chunked 超 %u KB），拒绝拉取",
+            ESP_LOGE(TAG, "版本源响应异常过大（超 %u KB），拒绝拉取",
                      (unsigned)(kMaxVersionJson / 1024));
             http->Close();
             return std::unexpected(NetworkError::ProtocolError());
         }
-    } else {
-        data = http->ReadAll();
     }
     http->Close();
 
@@ -174,6 +177,15 @@ NetworkResult<> Ota::CheckVersionStatic() {
         if (cJSON_IsString(version)) firmware_version_ = version->valuestring;
         if (cJSON_IsString(url)) firmware_url_ = url->valuestring;
         if (cJSON_IsString(version) && cJSON_IsString(url)) {
+            // 审查 E-P3：版本 json 直接给 http:// 固件地址=与重定向降级同一投毒面
+            //（明文下载可被同网段 ARP 欺骗替换镜像）——与 FollowRedirects 同口径拒绝
+            if (firmware_url_.rfind("https:", 0) != 0) {
+                ESP_LOGE(TAG, "拒绝非 https 固件地址：%s", firmware_url_.c_str());
+                firmware_url_.clear();
+                has_new_version_ = false;
+                cJSON_Delete(root);
+                return std::unexpected(NetworkError::InvalidArgument());
+            }
             has_new_version_ = IsNewVersionAvailable(current_version_, firmware_version_);
             if (has_new_version_) {
                 ESP_LOGI(TAG, "New version available: %s", firmware_version_.c_str());

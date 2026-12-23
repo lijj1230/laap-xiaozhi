@@ -96,10 +96,26 @@ static size_t json_str_end(const std::string& l, size_t vs) {
   return std::string::npos;
 }
 
+// 顶层键锚定（审查 P2）：正文经 json_escape 落盘后可能含 \"g\":\"…\" 幻影片段——
+// 只认前一字符是 { 或 , 的键位，否则转义正文会被当真字段（与 parse_gr/parse_x1 同族）
+static size_t find_top_key(const std::string& l, const char* key, size_t from = 0) {
+  size_t kp;
+  size_t kl = strlen(key);
+  while ((kp = l.find(key, from)) != std::string::npos) {
+    if (kp > 0 && (l[kp - 1] == '{' || l[kp - 1] == ',')) return kp;
+    from = kp + 1;
+  }
+  return std::string::npos;
+}
+
 static std::string parse_gtag(const std::string& l) {
-  size_t gp = l.find("\"g\":\"");
+  size_t gp = find_top_key(l, "\"g\":");
   if (gp == std::string::npos) return "";
-  size_t vs = gp + 5, ve = json_str_end(l, vs);
+  size_t vs = gp + 4;
+  // 跳过 "g": 后的引号（值以 " 开头）
+  if (vs >= l.size() || l[vs] != '"') return "";
+  vs++;
+  size_t ve = json_str_end(l, vs);
   if (ve == std::string::npos || ve == vs) return "";
   return sanitize_utf8(l.substr(vs, ve - vs));
 }
@@ -168,13 +184,21 @@ static std::string extract_x(const std::string& line) {
   size_t xe = x.rfind('"');
   if (xe == std::string::npos || xe == 0) return "";
   x = x.substr(0, xe);
-  // 常见转义还原
-  auto repl = [&](const std::string& a, const std::string& b) {
-    size_t p;
-    while ((p = x.find(a)) != std::string::npos) x.replace(p, a.size(), b);
-  };
-  repl("\\n", " "); repl("\\t", " "); repl("\\\"", "\"");
-  return sanitize_utf8(x);
+  // 按位置反转义（审查 P3）：逐字符扫描遇 \ 看下一字符决定映射——先还原 \\ 再做
+  // 其余替换会把 C:\\new 误还原成 C:\ ew（第二反斜杠与 n 配对被吃）。Windows 路径/
+  // 代码片段类记忆是常态输入
+  std::string out;
+  out.reserve(x.size());
+  for (size_t p = 0; p < x.size(); p++) {
+    if (x[p] == '\\' && p + 1 < x.size()) {
+      char c = x[p + 1];
+      if (c == 'n' || c == 't') { out += ' '; p++; continue; }
+      if (c == '"') { out += '"'; p++; continue; }
+      if (c == '\\') { out += '\\'; p++; continue; }
+    }
+    out += x[p];
+  }
+  return sanitize_utf8(out);
 }
 
 // ================= begin：残尾修复/计数/净化/对齐/重建工作环 =================
@@ -225,17 +249,15 @@ bool MemorySystem::begin() {
         if (line_effective(eff)) count_++;
       }
       if (changed) {
-        if (out.ok) {
-          fs_write_buf(EP_PATH, out.p, out.len);
+        if (out.ok && fs_write_buf(EP_PATH, out.p, out.len)) {
           ESP_LOGW(TAG, "episodes 净化/修复：%uB → %uB", (unsigned)sz, (unsigned)out.len);
         } else {
-          ESP_LOGE(TAG, "episodes 净化失败：PSRAM 缓冲不足，保留原文件");
+          ESP_LOGE(TAG, "episodes 净化失败（盘满/内存），保留原文件");
         }
       }
       heap_caps_free(buf);
     }
   }
-  reloadWork();
   return true;
 }
 
@@ -336,11 +358,10 @@ void MemorySystem::rewriteEpisodicByScore() {
       // count_ 口径=有效行（tombstone 行不算"记忆条数"）
       if (parse_x1(std::string(all + r.off, r.len)) == 0) kept++;
     }
-  if (out.ok) {
-    fs_write_buf(EP_PATH, out.p, out.len);
+  if (out.ok && fs_write_buf(EP_PATH, out.p, out.len)) {
     count_ = (uint32_t)kept;
   } else {
-    ESP_LOGE(TAG, "episodes 淘汰重写失败：PSRAM 缓冲不足，保留原文件");
+    ESP_LOGE(TAG, "episodes 淘汰重写失败（盘满/内存），count_ 保持原值");
   }
   heap_caps_free(all);
 }
@@ -393,11 +414,6 @@ void MemorySystem::logEvent(const char* role, const std::string& text) {
 void MemorySystem::logGoalEvent(const char* role, const std::string& text,
                                 const std::string& goal) {
   std::lock_guard<std::recursive_mutex> g(mux_);
-  std::string tmp = std::string(role) + ":" + sanitize_utf8(text);
-  if (tmp.length() > 160) tmp = utf8_cut(tmp, 160);
-  work_[workHead_] = tmp;
-  workHead_ = (workHead_ + 1) % WORK_MAX;
-  if (workLen_ < WORK_MAX) workLen_++;
   uint8_t imp = importance_of(role, text);
   if (!goal.empty() && imp < 3) imp = 3;   // 带目标标签的事件至少中等重要
   lastImp.store((int)imp, std::memory_order_relaxed);
@@ -410,16 +426,8 @@ void MemorySystem::logGoalEvent(const char* role, const std::string& text,
   appendEpisodic(role, text, imp, goal, grade);
 }
 
-std::string MemorySystem::recentContext(int maxChars) {
-  std::lock_guard<std::recursive_mutex> g(mux_);
-  std::string out;
-  out.reserve(256);
-  for (int i = 0; i < workLen_ && (int)out.length() < maxChars; i++) {
-    int idx = (workHead_ - 1 - i + WORK_MAX * 2) % WORK_MAX;
-    out = work_[idx] + "\n" + out;
-  }
-  return out;
-}
+// recentContext 已删（2026-12 审查：唯一读者不存在=工作记忆环整链死代码，
+// 与 12-21 删 recentTurns/recentContextExcluding 同口径；git 历史可找回）
 
 // recentContextExcluding / recentTurns 已删（2026-12-21 审计：零调用死接口，
 // recentContext 与 episodicNumberedTail 覆盖其场景；git 历史可找回）
@@ -781,11 +789,12 @@ int MemorySystem::moodApply(const std::string& llmText) {
     kept++;
   }
   if (applied) {
-    if (out.ok) {
-      fs_write_buf(EP_PATH, out.p, out.len);
+    if (out.ok && fs_write_buf(EP_PATH, out.p, out.len)) {
       count_ = (uint32_t)kept;
     } else {
-      ESP_LOGE(TAG, "情绪标注重写失败：PSRAM 缓冲不足");
+      // 审查 P3：写失败时调用方不得认定标注已落账（与 applyTidyOps 同口径）
+      ESP_LOGE(TAG, "情绪标注重写失败（盘满/内存），本轮未生效");
+      applied = 0;
     }
   }
   heap_caps_free(all);
@@ -831,8 +840,11 @@ void MemorySystem::rememberBoost(const std::string& fragment) {
     out.add(l);
     out.add("\n", 1);
   }
-  if (out.ok) fs_write_buf(EP_PATH, out.p, out.len);
-  else ESP_LOGE(TAG, "记忆强化重写失败：PSRAM 缓冲不足");
+  if (out.ok && fs_write_buf(EP_PATH, out.p, out.len)) {
+    // 强化已落盘
+  } else {
+    ESP_LOGE(TAG, "记忆强化重写失败（盘满/内存），本次强化未生效");
+  }
   heap_caps_free(all);
 }
 
@@ -923,12 +935,14 @@ std::string MemorySystem::episodicNumberedTail(int n, size_t maxBytes, bool incl
 // 新增 op:grade：[{"n":行号,"op":"grade","g":"M|N|X"}] 让云 LLM 整理时升级/
 // 降级记忆的保留档（major 保护 / noise 加速让位）。
 static bool set_line_gr(std::string& l, char g) {
-  size_t gp = l.find("\"gr\":\"");
+  // 顶层键锚定（审查 P2）：正文转义 \"gr\":\"X\" 幻影命中会改写正文一个字符
+  // 且操作静默丢失——find_top_key 只认 { 或 , 后的键位
+  size_t gp = find_top_key(l, "\"gr\":\"");
   if (gp != std::string::npos) {
     l[gp + 6] = g;
     return true;
   }
-  size_t ip = l.find("\"i\":");
+  size_t ip = find_top_key(l, "\"i\":");
   if (ip == std::string::npos) return false;
   size_t comma = l.find(',', ip);
   if (comma == std::string::npos) return false;
@@ -1078,8 +1092,7 @@ void MemorySystem::applyTidyOps(const std::string& opsJson) {
     keptEff++;
   }
   heap_caps_free(all);
-  if (out.ok) {
-    fs_write_buf(EP_PATH, out.p, out.len);
+  if (out.ok && fs_write_buf(EP_PATH, out.p, out.len)) {
     count_ = (uint32_t)keptEff;
     ESP_LOGI(TAG, "整理完成：墓碑 %d 条（本轮显式删 %d），改档 %d，有效剩 %d 条",
              tmb, cnt, graded, keptEff);
@@ -1090,12 +1103,9 @@ void MemorySystem::applyTidyOps(const std::string& opsJson) {
       ESP_LOGI(TAG, "物理行数 %d 超限（含墓碑），触发淘汰重写", keptAll);
       rewriteEpisodicByScore();
     }
-    // C4 审计修复：墓碑化后同步工作环——RAM 里的最近 40 条若还留着已删除的
-    // 原文，任何工作环消费者（recentContext/未来路径）会把"已删除"记忆继续
-    // 喂给云端，直到重启才消失
-    reloadWork();
   } else {
-    // 失败不再打成功账（审计 P2）：写入失败本轮变更未生效，只报警告不给统计
+    // 失败不再打成功账（审查 P1：fs_write_buf 失败=原文件未动，count_/日志/工作环
+    // 全不能按成功口径走——否则"已删"记忆仍可召回且面板计数虚低）
     ESP_LOGW(TAG, "晨间整理写入失败（盘满/内存），本轮未生效");
   }
 }
@@ -1120,7 +1130,6 @@ float MemorySystem::noveltyOf(const std::string& text) {
 
 void MemorySystem::onRestored() {
   std::lock_guard<std::recursive_mutex> g(mux_);
-  reloadWork();
   count_ = 0;
   size_t allLen = 0;
   char* all = fs_read_alloc(EP_PATH, FILE_CAP, allLen);
@@ -1142,37 +1151,6 @@ void MemorySystem::onRestored() {
 uint32_t MemorySystem::count() const {
   std::lock_guard<std::recursive_mutex> g(mux_);
   return count_;
-}
-
-void MemorySystem::reloadWork() {
-  std::lock_guard<std::recursive_mutex> g(mux_);
-  workLen_ = 0; workHead_ = 0;
-  size_t allLen = 0;
-  char* all = fs_read_alloc(EP_PATH, FILE_CAP, allLen);
-  if (all == nullptr) return;
-  std::deque<std::string> tail;
-  size_t pos = 0;
-  while (pos < allLen) {
-    size_t eol = pos;
-    while (eol < allLen && all[eol] != '\n') eol++;
-    std::string l(all + pos, eol - pos);
-    pos = eol + 1;
-    if (!line_effective(l)) continue;   // 墓碑行不回工作环（已失效的记忆不再被"想起"）
-    if (l.find("\"r\":\"") == std::string::npos || l.find("\"x\":\"") == std::string::npos) continue;
-    tail.push_back(std::move(l));
-    if ((int)tail.size() > WORK_MAX) tail.pop_front();
-  }
-  heap_caps_free(all);
-  for (auto& l : tail) {
-    size_t rp = l.find("\"r\":\"");
-    std::string role = l.substr(rp + 5, l.find('"', rp + 5) - (rp + 5));
-    std::string x = extract_x(l);
-    std::string entry = role + ":" + x;
-    if (entry.length() > 160) entry = utf8_cut(entry, 160);
-    work_[workHead_] = entry;
-    workHead_ = (workHead_ + 1) % WORK_MAX;
-    if (workLen_ < WORK_MAX) workLen_++;
-  }
 }
 
 }  // namespace laap

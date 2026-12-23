@@ -63,17 +63,10 @@ void Protocol::SetError(const std::string& message, const std::string& detail) {
     SetError(message + "\n" + detail);
 }
 
-void Protocol::SendAbortSpeaking(AbortReason reason) {
-    std::string message = "{\"session_id\":\"" + session_id_ + "\",\"type\":\"abort\"";
-    if (reason == kAbortReasonWakeWordDetected) {
-        message += ",\"reason\":\"wake_word_detected\"";
-    }
-    message += "}";
-    SendText(message);
-}
-
 // JSON 字符串字面量转义（协议层本地实现——不依赖上层组件；裸拼接在文本含
-// 引号/反斜杠/控制符时破损整帧，上游公共缺口，2026-12-21 审计 P2 下沉修复）
+// 引号/反斜杠/控制符时破损整帧，上游公共缺口，2026-12-21 审计 P2 下沉修复）。
+// 审查 E-P3：session_id 同样服务端下发原样回存，异常值会打爆所有出站帧——
+// 四个带 session_id 的帧全部经此转义
 static std::string JsonEscape(const std::string& s) {
     std::string o;
     o.reserve(s.size() + 8);
@@ -97,6 +90,15 @@ static std::string JsonEscape(const std::string& s) {
     return o;
 }
 
+void Protocol::SendAbortSpeaking(AbortReason reason) {
+    std::string message = "{\"session_id\":\"" + JsonEscape(session_id_) + "\",\"type\":\"abort\"";
+    if (reason == kAbortReasonWakeWordDetected) {
+        message += ",\"reason\":\"wake_word_detected\"";
+    }
+    message += "}";
+    SendText(message);
+}
+
 void Protocol::SendWakeWordDetected(const std::string& wake_word) {
     std::string json = "{\"session_id\":\"" + JsonEscape(session_id_) +
                        "\",\"type\":\"listen\",\"state\":\"detect\",\"text\":\"" +
@@ -105,7 +107,7 @@ void Protocol::SendWakeWordDetected(const std::string& wake_word) {
 }
 
 void Protocol::SendStartListening(ListeningMode mode) {
-    std::string message = "{\"session_id\":\"" + session_id_ + "\"";
+    std::string message = "{\"session_id\":\"" + JsonEscape(session_id_) + "\"";
     message += ",\"type\":\"listen\",\"state\":\"start\"";
     if (mode == kListeningModeRealtime) {
         message += ",\"mode\":\"realtime\"";
@@ -120,13 +122,13 @@ void Protocol::SendStartListening(ListeningMode mode) {
 
 void Protocol::SendStopListening() {
     std::string message =
-        "{\"session_id\":\"" + session_id_ + "\",\"type\":\"listen\",\"state\":\"stop\"}";
+        "{\"session_id\":\"" + JsonEscape(session_id_) + "\",\"type\":\"listen\",\"state\":\"stop\"}";
     SendText(message);
 }
 
 void Protocol::SendMcpMessage(const std::string& payload) {
     std::string message =
-        "{\"session_id\":\"" + session_id_ + "\",\"type\":\"mcp\",\"payload\":" + payload + "}";
+        "{\"session_id\":\"" + JsonEscape(session_id_) + "\",\"type\":\"mcp\",\"payload\":" + payload + "}";
     SendText(message);
 }
 

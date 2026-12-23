@@ -110,19 +110,23 @@ bool LaapRules::apply(const std::string& llmOutput) {
   for (int i = 0; i < n; i++) {
     const std::string& line = picked[i];
     int best = -1;
-    float bestCov = -1;
+    float bestSim = -1;
     bool exact = false;
     for (int j = 0; j < sc; j++) {
       if (slots[j] == line) { exact = true; break; }
       float c1 = bigram_coverage(slots[j], line);
       float c2 = bigram_coverage(line, slots[j]);
-      float m = c1 > c2 ? c1 : c2;
-      if (m > bestCov) { bestCov = m; best = j; }
+      float m = c1 < c2 ? c1 : c2;   // 双向取 min 作相似度（审查 D-P3）
+      if (m > bestSim) { bestSim = m; best = j; }
     }
     if (exact) continue;                                    // 已有同款：跳过
-    if (best >= 0 && bestCov >= 0.16f) {                    // 相似：就地更新
+    // 审查 D-P3：相似判定改双向都 ≥0.16 且只在满表时才允许就地替换——单向 max
+    // 会把"开会时不要发消息"与"睡觉时不要发消息"判成同一条（共享 bigram 达标），
+    // 未满表时本可追加却撞掉旧规则（隐性丢数据）
+    bool similar = best >= 0 && bestSim >= 0.16f;
+    if (similar && sc >= RULES_MAX) {                       // 相似且无空位：就地更新
       if (slots[best] != line) { slots[best] = line; changed = true; }
-    } else if (sc < RULES_MAX) {                            // 全新：追加
+    } else if (sc < RULES_MAX) {                            // 全新（或空位够）：追加
       slots[sc++] = line;
       changed = true;
     } else if (best >= 0 && slots[best] != line) {          // 满：写最相近的一条（不删不扩）

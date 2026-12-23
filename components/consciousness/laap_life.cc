@@ -126,7 +126,8 @@ static std::string s_councilLine;         // 最近一次魂议结论（快照�
 // 工具）读点在协议/web 任务——裸 uint32 跨核读撕裂风险（xtensa 32 位 atomic 无锁零开销）
 static std::atomic<uint32_t> s_smTotal{0};   // 目标工作会话总数（结算口径）
 static std::atomic<uint32_t> s_smIdleN{0};   // 其中空转数
-static int s_refuteStreak = 0;            // 教训被连续反证次数（≥2=在用错误经验自改）
+static std::atomic<int> s_refuteStreak{0};   // 教训被连续反证次数（≥2=在用错误经验自改）；
+                                             // atomic（审查 A-P3）：心跳写/协议任务 metacog_gate 读
 
 static std::string metacog_line() {
   char b[160];
@@ -262,12 +263,20 @@ void life_note_conversation(const std::string& userText, const std::string& assi
   enqueue_note_locked(1, asst);
 }
 
+// 行内分隔符消毒（审查 A-P3）：队列串按首个 '|' 拆字段，字段内容含 '|' 会
+// 错位（与 life_add_intent/lesson_candidate 同款，这两处漏了 kind3/kind6）
+static std::string strip_pipe(std::string v) {
+  for (auto& c : v)
+    if (c == '|' || c == '\n' || c == '\r') c = ' ';
+  return v;
+}
+
 // C 通道：宿主相机（self.camera.take_photo）Explain 成功后调用——设备"看见"了。
 // 云视觉服务的描述随拍随回；这里只入队，心跳任务统一落账（单一写者）
 void life_note_vision(const std::string& question, const std::string& description) {
   if (description.empty()) return;
-  enqueue_note(6, utf8_cut(sanitize_utf8(question), 36) + "|" +
-                      utf8_cut(sanitize_utf8(description), 180));
+  enqueue_note(6, strip_pipe(utf8_cut(sanitize_utf8(question), 36)) + "|" +
+                      strip_pipe(utf8_cut(sanitize_utf8(description), 180)));
 }
 
 // D 通道：云情绪回灌（宿主 llm 消息的 emotion；服务器侧情绪分析）
@@ -305,8 +314,8 @@ bool life_record_insight(const std::string& insight) {
 }
 
 bool life_teach_skill(const std::string& trigger, const std::string& instruction) {
-  enqueue_note(3, utf8_cut(sanitize_utf8(trigger), 30) + "|" +
-                      utf8_cut(sanitize_utf8(instruction), 90));
+  enqueue_note(3, strip_pipe(utf8_cut(sanitize_utf8(trigger), 30)) + "|" +
+                      strip_pipe(utf8_cut(sanitize_utf8(instruction), 90)));
   return true;
 }
 
@@ -548,7 +557,8 @@ static bool in_quiet_window() {
 static int wifi_rssi() {
   wifi_ap_record_t ap;
   if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK && ap.rssi < 0) return ap.rssi;
-  return -100;
+  return 0;   // 未知（审查 A-P3：原 -100 会被 rq/sense 当"最差信号"而非"离线"，
+              // 断网期间连续记惊讶污染预测误差通道；消费方有 rssi==0 的未知分支）
 }
 
 // 把"想说什么"经宿主 listen-detect 注入给云端（云 LLM 生成+云 TTS 出声）。
@@ -623,7 +633,9 @@ static bool owner_recent(uint32_t ms) {
     // 按"主人可能还在旁边"保守处理——否则归零会让独白/提醒/表达开机即开闸自说自话
     return nowMs < 30UL * 60000UL;
   }
-  return (int32_t)(nowMs - mind.lastUserMs) < (int32_t)ms;
+  // 无符号模减法（审查 A-P1）：阈值均为分钟级，回绕安全；(int32_t) 强转会让
+  // 真实间隔超 24.8 天（长假遗忘）变负数=恒判"主人刚说话"，五个自主通道全静默
+  return nowMs - mind.lastUserMs < ms;
 }
 
 // F2 时间感（提示注入用；云 persona 也能自己看钟，这只是让指令更具体）
@@ -1738,6 +1750,10 @@ std::string life_crash_log_read(int maxBytes) {
   return all.substr(all.size() - maxBytes);   // 尾部优先（最新崩溃）
 }
 
+// 快照恢复 lessons 后重载 RAM 证据表（审查 D-P1：s_lessons[] 只在启动装载，
+// 不重载=旧证据表会在下次 lessons save 时把恢复结果覆盖回去）
+void life_lessons_reload() { lessons_load(); }
+
 // ============================================================
 // 心跳任务：10s 一拍
 // ============================================================
@@ -1802,14 +1818,20 @@ static void life_task(void*) {
       if (ec == Cognition::EXP_OWNER_COME && ownerCame) {
         mind.expectOutcome(true);
         s_sawUserSinceExp = false;
-      } else if (nowMs - mind.expectAtMs() > 600000UL) {
-        bool fulfilled;
-        if (ec == Cognition::EXP_OWNER_COME) fulfilled = ownerCame;
-        else if (ec == Cognition::EXP_OWNER_AWAY) fulfilled = !ownerCame;
-        else if (ec == Cognition::EXP_WORLD_ACTIVE) fulfilled = s_sawUserSinceExp;
-        else fulfilled = !s_sawUserSinceExp;
-        mind.expectOutcome(fulfilled);
-        s_sawUserSinceExp = false;
+      } else {
+        // 审查 A-P1：本拍 drain 刚武装的预期，expectAtMs 晚于拍首 nowMs——
+        // 无符号减法下溢成 ~49.7 天 → 10 分钟观察窗恒"已到"、当拍即结算。
+        // 结算时钟必须取实时时刻（同息屏 nowMs2 的修法）
+        uint32_t nowMs3 = (uint32_t)(esp_timer_get_time() / 1000LL);
+        if (nowMs3 - mind.expectAtMs() > 600000UL) {
+          bool fulfilled;
+          if (ec == Cognition::EXP_OWNER_COME) fulfilled = ownerCame;
+          else if (ec == Cognition::EXP_OWNER_AWAY) fulfilled = !ownerCame;
+          else if (ec == Cognition::EXP_WORLD_ACTIVE) fulfilled = s_sawUserSinceExp;
+          else fulfilled = !s_sawUserSinceExp;
+          mind.expectOutcome(fulfilled);
+          s_sawUserSinceExp = false;
+        }
       }
     }
     // ---- 表达：dominance 过阈值（经云出声）——唯一的"自发声"通道 ----
@@ -1921,7 +1943,7 @@ static void life_task(void*) {
       // 武装条件：刚结束的这场对话确实有主人参与（5 分钟内主人说过话）——
       // 否则设备自己独白会话结束也会误武装（实测：开机后无人在场也乱提）
       if (s_prevBusy && !busyNow && mind.intentCount() > 0 && !in_quiet_window() &&
-          mind.lastUserMs != 0 && (int32_t)(nowMs - mind.lastUserMs) < 300000) {
+          mind.lastUserMs != 0 && nowMs - mind.lastUserMs < 300000) {
         if (s_lastRemindMs == 0 || nowMs - s_lastRemindMs > cd) s_remindArmed = true;
       }
       // 留痕：主人安静 ≥8 分钟（与旧开口时机一致；只是不再出声）

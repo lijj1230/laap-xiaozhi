@@ -88,16 +88,20 @@ bool Config::save() {
     ESP_LOGE(TAG, "NVS 命名空间打开失败");
     return false;
   }
-  nvs_set_u32(h, "exprCd", expressCdMin);
-  nvs_set_u32(h, "expDay", expressDayMax);
-  nvs_set_u32(h, "smDay", soulmeetDayMax);
-  nvs_set_u32(h, "idleSil", idleSilenceMin);
-  nvs_set_u32(h, "idleEvr", idleEveryMin);
-  nvs_set_i32(h, "quietSt", (int32_t)quietStart);
-  nvs_set_i32(h, "quietEn", (int32_t)quietEnd);
-  nvs_set_u32(h, "scrOff", screenOffMin);
-  bool ok = nvs_commit(h) == ESP_OK;
+  // 审查 D-P3：逐键返回值全查——NVS 近满时单个 set 可能静默失败但 commit 仍 OK，
+  // 只看 commit 会报成功而半数键没存，重启后半数配置回默认
+  bool ok = true;
+  ok &= (nvs_set_u32(h, "exprCd", expressCdMin) == ESP_OK);
+  ok &= (nvs_set_u32(h, "expDay", expressDayMax) == ESP_OK);
+  ok &= (nvs_set_u32(h, "smDay", soulmeetDayMax) == ESP_OK);
+  ok &= (nvs_set_u32(h, "idleSil", idleSilenceMin) == ESP_OK);
+  ok &= (nvs_set_u32(h, "idleEvr", idleEveryMin) == ESP_OK);
+  ok &= (nvs_set_i32(h, "quietSt", (int32_t)quietStart) == ESP_OK);
+  ok &= (nvs_set_i32(h, "quietEn", (int32_t)quietEnd) == ESP_OK);
+  ok &= (nvs_set_u32(h, "scrOff", screenOffMin) == ESP_OK);
+  ok &= (nvs_commit(h) == ESP_OK);
   nvs_close(h);
+  if (!ok) ESP_LOGE(TAG, "NVS 配置保存不完整（部分键写入失败）");
   return ok;
 }
 

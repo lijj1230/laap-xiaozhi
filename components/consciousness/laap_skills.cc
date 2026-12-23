@@ -57,8 +57,12 @@ void LaapSkills::ensureLoadedLocked() {
                                                                 : ln.substr(b1 + 1));
     // 装载同口径重截（teach 写入是 30/90B，防盘上被带外改出的超长行在 save 时
     // snprintf 截断产生 UTF-8 半字节污染——审计 2026-12-21 P2）
+    // 审查 D-P2：装载也过 sanitize_row——2026-12-23 修复前落盘的旧毒行
+    // （骨架 token 伪造技能行/验证标记）在 load→save 循环里永生，必须装载即清洗
     trig = utf8_cut(trig, 30);
     instr = utf8_cut(instr, 90);
+    sanitize_row(trig);
+    sanitize_row(instr);
     uint16_t hits = 0;
     if (b2 != std::string::npos) hits = (uint16_t)atoi(ln.substr(b2 + 1).c_str());
     if (trig.empty() || instr.empty()) continue;
@@ -250,6 +254,9 @@ void LaapSkills::ensurePropsLoadedLocked() {
     p.trig = utf8_cut(sanitize_utf8(ln.substr(0, b1)), 30);
     p.instr = utf8_cut(sanitize_utf8(ln.substr(b1 + 1, b2 - b1 - 1)), 90);
     p.why = utf8_cut(sanitize_utf8(ln.substr(b2 + 1, b3 - b2 - 1)), 80);
+    sanitize_row(p.trig);   // 审查 D-P2：候选区装载同款清洗（与主表装载同口径）
+    sanitize_row(p.instr);
+    sanitize_row(p.why);
     p.ts = (uint32_t)strtoul(ln.substr(b3 + 1).c_str(), nullptr, 10);
     if (p.trig.empty() || p.instr.empty()) continue;
     props_[propN_++] = p;
@@ -397,8 +404,14 @@ std::string LaapSkills::judgeCandidate(int idx, bool good, int curTotalN, int cu
   bool hadEvicted = false;
   int evictedIdx = -1;
   if (n_ >= SKILLS_MAX) {
-    int coldest = 0;
-    for (int k = 1; k < n_; k++) if (s_[k].hits < s_[coldest].hits) coldest = k;
+    // 审查 D-P2：淘汰只在自生槽（st!=0）里选——主人教的技能（st==0）有最终
+    // 控制权，不得被回放通过的自生技能静默顶掉（settleByTrig/retireByTrig 同款约束）
+    int coldest = -1;
+    for (int k = 0; k < n_; k++) {
+      if (s_[k].st == 0) continue;
+      if (coldest < 0 || s_[k].hits < s_[coldest].hits) coldest = k;
+    }
+    if (coldest < 0) return "拒（技能库全为主人所教，自生技能无空位；请主人先退役一条）";
     evicted = s_[coldest];
     evictedIdx = coldest;
     hadEvicted = true;

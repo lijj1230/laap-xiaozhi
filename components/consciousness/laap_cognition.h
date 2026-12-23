@@ -112,7 +112,8 @@ public:
   std::string goalContext() const;         // MCP goal_context：全量目标板
   // 锁内精确查重（任意状态）：t 与目标正文互为包含=true。add_intent 去重用
   bool goalTextExists(const std::string& t) const;
-  // 写回：action 0=进展 1=下一步 2=受阻 3=完成；命中=正文全等或互为包含；statusOut 回填终态
+  // 写回：action 0=进展 1=下一步 2=受阻 3=完成；命中=正文全等或参数为目标正文的前缀
+  // （审查 C-P3 修正注释：无反向包含——长输入内嵌短目标不命中，MCP 工具文档同口径）
   bool goalUpdate(const std::string& textOrPrefix, uint8_t action,
                   const std::string& note, uint8_t* statusOut = nullptr);
   // P0-1 会话结算：一次目标工作会话结束后记账（workedN++，有写回则 progN++）。
@@ -175,6 +176,9 @@ public:
   void evolveAfterChat(int userBytes);
   void saveEvolution(bool force = false);
   void reloadEvolution() { loadEvolution(); }
+  // 快照恢复 evolution/goals 后必须调（审查 D-P1）：RAM 里的 gen/性格/PSI/目标板
+  // 是旧值——saveEvolution 96 拍节流一到期就把恢复结果整个覆盖回去
+  void restoreReload() { loadEvolution(); loadGoals(); }
   uint32_t generation() const { return gen_; }
   uint32_t cycles() const { return cycles_; }
   uint32_t chats() const { return chats_; }

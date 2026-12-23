@@ -20,7 +20,9 @@
 //   self.paper_search          设备侧学术检索（Crossref；论文/理论，零 Key）
 // 命名说明：idle_* 两个参数控制静默**内省**节奏（2026-11-13 独白静默化后不出声）
 // 线程契约：所有回调只走 laap_life 的队列/快照接口（单一写者=心跳任务）；
-// web_search 例外：就地同步 HTTP（协议任务本来就同步等工具结果，相机工具同模式）
+// 网络重工具（web_search/paper_search/upload_insight/ota_check/research_note）标
+// run_off_main=true 在 mcp_worker 任务执行（2026-12-21 P1：就地 HTTP 会阻塞主循环
+// 8-30s=对话假死）——新增重 IO 工具必须同样标 off-main
 // ============================================================
 #include "mcp_server.h"
 #include "application.h"    // self.ota_check：Application::ota()/Reboot()/GetDeviceState()
@@ -494,7 +496,10 @@ void laap_register_consciousness_tools() {
                     snprintf(out, sizeof(out),
                              "{\"online\":true,\"ip\":\"%s\",\"panel\":\"http://%s:8080\","
                              "\"wifi\":\"%s\",\"rssi\":%d,\"fw\":\"%s\",\"uptime_min\":%ld}",
-                             ipStr, ipStr, laap::json_escape(ssid).c_str(), (int)rssi,
+                             ipStr, ipStr,
+                             // 审查 E-P3：GBK/二进制 SSID 只转义不清洗会出非法 UTF-8，
+                             // 云端 JSON 解码失败整帧丢弃（工具静默失效）
+                             laap::json_escape(laap::sanitize_utf8(ssid)).c_str(), (int)rssi,
                              esp_app_get_description()->version,
                              (long)(esp_timer_get_time() / 60000000LL));
                     return std::string(out);

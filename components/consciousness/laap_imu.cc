@@ -63,16 +63,21 @@ bool imuInit() {
   }
   wr(REG_RESET, 0xB0);
   vTaskDelay(pdMS_TO_TICKS(20));
+  // QMI8658 规范：CTRL2/CTRL3（量程/ODR）须在传感器 disabled 时写入（审查 D-P2）
+  // ——先使能再配置会被芯片忽略、量程停在复位默认，代码却按 ±4g 固定除 8192
   wr(REG_CTRL1, 0x40);       // 地址自增
-  wr(REG_CTRL7, 0x03);       // 使能加速度+陀螺仪
   wr(REG_CTRL2, 0x95);       // ACC 4g 250Hz
   wr(REG_CTRL3, 0xD5);       // GYR 512dps 250Hz
+  wr(REG_CTRL7, 0x03);       // 配置完成后再使能加速度+陀螺仪
   vTaskDelay(pdMS_TO_TICKS(30));
-  uint8_t chk = 0;
+  uint8_t chk = 0, chk2 = 0, chk3 = 0;
   // 回读校验：读失败与值不对都要拒绝就绪（原写法 rd 失败时短路跳过告警、
-  // 顺落 s_ok=true → IMU 假就绪、motion 通道永久 0 且失去惰性重试，审计 2026-12-21 P2）
-  if (!rd(REG_CTRL7, &chk, 1) || chk != 0x03) {
-    ESP_LOGW(TAG, "CTRL7 回读 0x%02X != 0x03，配置未生效", chk);
+  // 顺落 s_ok=true → IMU 假就绪、motion 通道永久 0 且失去惰性重试，审计 2026-12-21 P2）；
+  // CTRL2/CTRL3 一并回读（量程错档=motion 幅值系统性偏差数倍，只验 CTRL7 查不出）
+  if (!rd(REG_CTRL7, &chk, 1) || chk != 0x03 ||
+      !rd(REG_CTRL2, &chk2, 1) || chk2 != 0x95 ||
+      !rd(REG_CTRL3, &chk3, 1) || chk3 != 0xD5) {
+    ESP_LOGW(TAG, "配置回读不符（CTRL7=%02X CTRL2=%02X CTRL3=%02X），拒绝就绪", chk, chk2, chk3);
     return false;
   }
   s_ok = true;

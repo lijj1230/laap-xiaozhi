@@ -59,6 +59,8 @@ private:
     bool IsNewVersionAvailable(const std::string& currentVersion, const std::string& newVersion);
     std::string GetActivationPayload();
     std::unique_ptr<Http> SetupHttp();
+    // 重放全部协议头（审查 E-P3：HttpClient::Open 会清头，重定向每跳必须重设）
+    void ApplyHeaders(class Http* http);
 };
 
 #endif // _OTA_H

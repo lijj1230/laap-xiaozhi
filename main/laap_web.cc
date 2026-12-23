@@ -237,7 +237,7 @@ input[type=range]{padding:0}
 </div></div>
 <script>
 const $=id=>document.getElementById(id);
-const esc=t=>String(t??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const esc=t=>String(t??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmt=(v,d)=>(v==null||isNaN(+v))?'—':(+v).toFixed(d==null?0:d);
 const DEV={idle:'待机',listening:'聆听',speaking:'说话',connecting:'连接中',activating:'激活中',starting:'启动中',upgrading:'升级中',notifying:'提醒',unknown:'—'};
 const DEVC={idle:'#96b0a1',listening:'#8ba4bd',speaking:'#c8b28b',connecting:'#a89fc7',activating:'#a89fc7',starting:'#a89fc7',upgrading:'#c8b28b',notifying:'#c09d99',unknown:'#565349'};
@@ -341,7 +341,7 @@ const NAV=[['nav-now','此刻'],['nav-goal','目标'],['nav-probe','探查'],['n
 $('navchips').innerHTML=NAV.map(function(n){return '<button class="ghost mini" onclick="goNav(\''+n[0]+'\')">'+n[1]+'</button>'}).join('');
 function goNav(id){document.getElementById(id).scrollIntoView({behavior:'smooth',block:'start'})}
 async function loadVol(){try{const v=JSON.parse(await j('/api/volume'));if(v.ok){$('vol').value=v.volume;$('vol').dataset.saved=v.volume;$('volv').textContent=v.volume;$('vol').disabled=false}else $('vol').disabled=true}catch(e){$('vol').disabled=true;$('volv').textContent='?'}}
-function volPost(){const old=+document.getElementById('vol').dataset.saved||+$('vol').value;
+function volPost(){const s=+document.getElementById('vol').dataset.saved,old=Number.isFinite(s)?s:+document.getElementById('vol').value;
  j('/api/volume',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'volume='+$('vol').value}).then(function(r){return r.json()}).then(function(v){
   if(v.ok){$('volv').textContent=v.volume;$('vol').dataset.saved=v.volume}else{$('vol').value=old;$('volv').textContent=old}}).catch(function(){$('vol').value=old;$('volv').textContent=old})}
 async function rebootDev(){if(!confirm('重启设备？语音与面板将中断约 20 秒。'))return;
@@ -566,7 +566,10 @@ $('vol').addEventListener('change',volPost);
 // ---------------- 工具 ----------------
 static esp_err_t send_json(httpd_req_t* req, const std::string& body) {
   httpd_resp_set_type(req, "application/json");
-  httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+  // 审查 F-P2：删除 ACAO:*——面板同源使用零依赖，此头把对话/记忆/快照的跨域
+  // 可读性主动打开（恶意网页 fetch 即可静默读取），还使 x-www-form-urlencoded
+  // 的免预检 CSRF 写成为可能（/api/reboot 等）。私密数据同时禁中间盒缓存
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
   return httpd_resp_send(req, body.c_str(), body.size());
 }
 
@@ -758,7 +761,10 @@ static esp_err_t h_cfg_post(httpd_req_t* req) {
         any |= laap::cfg_set_field(k, strtol(v, nullptr, 10));   // 加锁接口（NVS 同步）
     }
   }
-  if (any && !laap::cfg.save()) ESP_LOGW(TAG, "NVS 写失败（本次有效，重启还原）");
+  // 审查 F-P3：8 键全空（前端整表清空提交）时 any=false，原样回 200+当前配置
+  // 会被前端当"已保存"——如实报无修改
+  if (!any) return send_json(req, "{\"ok\":false,\"note\":\"没有有效修改（8 个字段全为空）\"}");
+  if (!laap::cfg.save()) ESP_LOGW(TAG, "NVS 写失败（本次有效，重启还原）");
   ESP_LOGI(TAG, "Web 面板改配置：%s", cfg_json().c_str());
   return send_json(req, cfg_json());
 }
@@ -778,11 +784,17 @@ static esp_err_t h_rules_post(httpd_req_t* req) {
     remaining -= r;
   }
   drain_body(req, (int)body.size());   // 钳位/早退残余都要排空，防 keep-alive 串请求（审计 P2）
+  // 审查 F-P3：钳位落在行中间时残缺末行会按完整行入库（"半句话"规则进注入段）——
+  // 回退到最后换行，丢弃残行
+  if ((int)body.size() >= 1500) {
+    size_t lastNl = body.rfind('\n');
+    if (lastNl != std::string::npos && lastNl > 0) body = body.substr(0, lastNl);
+  }
   if (body.empty()) {
     // 无 body + ?clear=1：整表清空（规则被语音截断写坏时的急救通道）
-    char q[16];
+    char q[16], v[8];
     if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK &&
-        httpd_query_key_value(q, "clear", q, sizeof(q)) == ESP_OK) {
+        httpd_query_key_value(q, "clear", v, sizeof(v)) == ESP_OK) {
       laap::rules.clear();
       ESP_LOGW(TAG, "面板清空规则表");
       return send_json(req, "{\"ok\":true,\"text\":\"\"}");
@@ -844,6 +856,11 @@ static esp_err_t h_skills_post(httpd_req_t* req) {
     remaining -= r;
   }
   drain_body(req, (int)body.size());   // 钳位/早退残余都要排空，防 keep-alive 串请求（审计 P2）
+  // 审查 F-P3：同 h_rules_post——钳位残行按完整行教出截断指令，回退丢弃
+  if ((int)body.size() >= 1500) {
+    size_t lastNl = body.rfind('\n');
+    if (lastNl != std::string::npos && lastNl > 0) body = body.substr(0, lastNl);
+  }
   if (body.empty()) return send_json(req, "{\"error\":\"empty body\"}");
   int n = 0;
   size_t pos = 0;
@@ -865,6 +882,7 @@ static esp_err_t h_skills_post(httpd_req_t* req) {
 // POST /api/proposals?clear=1|drop=1|accept=1：PC 侧处理目标提案
 // （accept=最新提案入目标板；drop=删最新；clear=清空。语音有同效口令）
 static esp_err_t h_proposals_post(httpd_req_t* req) {
+  drain_body(req, 0);   // 审查 F-P3：查询串驱动的 POST 也排空残余，防 keep-alive 串请求
   char q[64] = {0};
   int done = -1;
   std::string accepted;
@@ -890,8 +908,7 @@ static esp_err_t h_proposals_post(httpd_req_t* req) {
 // POST /api/skill_props?accept=N|reject=N|retire=<触发词>：C4 自生技能的人工处理
 // （主人接受=跳过回放直接进试用——主人的判断高于云 LLM 的回放裁决）
 static esp_err_t h_skill_props_post(httpd_req_t* req) {
-  // 审计修复：原 q[96] 装不下最长触发词的 retire 查询（30B 触发词 URL 编码后
-  // 90+ 字符 → 截断 → 解析全败 → 退役无声失败）
+  drain_body(req, 0);   // 审查 F-P3：同 proposals（查询串驱动 POST 排空残余）
   char q[192] = {0};
   std::string msg;
   if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
@@ -906,9 +923,15 @@ static esp_err_t h_skill_props_post(httpd_req_t* req) {
       msg = laap::life_judge_skill((int)idx, false);
       if (msg.empty()) msg = "候选序号无效";
       ESP_LOGI(TAG, "面板弃技能候选 #%s", v);
-    } else if (httpd_query_key_value(q, "retire", v, sizeof(v)) == ESP_OK) {
-      msg = laap::life_retire_skill(v);
-      ESP_LOGI(TAG, "面板退役技能：%s", msg.c_str());
+    } else {
+      // 审查 F-P2：retire 走 url_get——httpd_query_key_value 拿到的是未解码的
+      // 百分号编码原值（中文触发词永不匹配）且 v[48] 装不下 30B 触发词的编码形态
+      // （上轮 q[96]→q[192] 只修了外层，本分支实际仍坏）；url_get 自带解码+UTF-8 回退
+      char trig[64] = {0};
+      if (url_get(req, "retire", trig, sizeof(trig)) && trig[0] != 0) {
+        msg = laap::life_retire_skill(trig);
+        ESP_LOGI(TAG, "面板退役技能：%s", msg.c_str());
+      }
     }
   }
   if (msg.empty()) return send_json(req, "{\"error\":\"use ?accept=N|reject=N|retire=<trig>\"}");
@@ -965,15 +988,16 @@ static esp_err_t h_ins_token(httpd_req_t* req) {
 // laap_snap/life 侧）；恢复前当前状态备份到 .pre（后悔药的后悔药）。夜间整理链自动拍（12h 节流）
 static esp_err_t h_snapshots(httpd_req_t* req) {
   if (req->method == HTTP_POST) {
-    char q[16] = {0};
+    char q[16] = {0}, v[8] = {0};
     if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK &&
-        httpd_query_key_value(q, "restore", q, sizeof(q)) == ESP_OK) {
+        httpd_query_key_value(q, "restore", v, sizeof(v)) == ESP_OK) {
       // 严格解析序号：全数字（首字符须为数字，拒负号/空白）、非空、[0,64)
       // （2026-12-22 审计 P1：恢复会动 life/记忆状态，移出 httpd 任务改排队执行）
       char* end = nullptr;
-      long idx = strtol(q, &end, 10);
-      if (!isdigit((unsigned char)q[0]) || *end != 0 || idx < 0 || idx >= 64)
+      long idx = strtol(v, &end, 10);
+      if (!isdigit((unsigned char)v[0]) || *end != 0 || idx < 0 || idx >= 64)
         return send_json(req, "{\"ok\":false,\"msg\":\"序号无效（须为数字）\"}");
+      drain_body(req, 0);   // 审查 F-P3：POST 无 body 也要排空，防 keep-alive 残余毒化下一请求
       ESP_LOGI(TAG, "收到恢复请求 idx=%ld", idx);
       laap::laapSnapRequestRestore((int)idx);
       return send_json(req, "{\"ok\":true,\"msg\":\"恢复请求已排队，设备将在心跳拍内"
@@ -998,6 +1022,10 @@ static esp_err_t h_ota_post(httpd_req_t* req) {
   }
   if (total < 100000 || total > 3900000)   // OTA 槽 0x3F0000≈3.9MB，钳位防溢
     return send_json(req, "{\"error\":\"size 参数缺失或超限（100KB..3.9MB）\"}");
+  // 审查 F-P3：声明值必须与实际 body 一致——声明 < 实际时循环只读 total 就返回，
+  // 余下固件字节残留 keep-alive 连接毒化下一请求（镜像哈希拦得住变砖，拦不住串请求）
+  if ((size_t)req->content_len != total)
+    return send_json(req, "{\"error\":\"size 与请求体不一致\"}");
   const esp_partition_t* part = esp_ota_get_next_update_partition(nullptr);
   if (part == nullptr) return send_json(req, "{\"error\":\"无可用 OTA 分区\"}");
   esp_ota_handle_t handle = 0;
@@ -1075,6 +1103,7 @@ static esp_err_t h_volume(httpd_req_t* req) {
 // 重启设备（面板远程重启；回响应后 300ms 再动手，让响应先出门）
 static esp_err_t h_reboot(httpd_req_t* req) {
   if (req->method != HTTP_POST) return httpd_resp_send_err(req, HTTPD_405_METHOD_NOT_ALLOWED, "POST only");
+  drain_body(req, 0);   // 审查 F-P3：查询串驱动 POST 同款排空（重启前清干净连接）
   ESP_LOGW(TAG, "面板请求重启设备");
   send_json(req, "{\"ok\":true,\"msg\":\"设备正在重启，约 20 秒后恢复\"}");
   vTaskDelay(pdMS_TO_TICKS(300));

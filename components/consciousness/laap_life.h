@@ -55,6 +55,9 @@ std::string life_retire_skill(const std::string& trigger);    // 主人/面板�
 // ---- 故障日志（self.upload_crash_log 后端）：崩溃史硬文件，与可淘汰的记忆分开 ----
 std::string life_crash_log_read(int maxBytes);   // 读尾部（最新崩溃优先）；空=无记录
 
+// 快照恢复 lessons 后必须调（审查 D-P1）：RAM 的 s_lessons[] 是启动时装载的旧值
+void life_lessons_reload();
+
 // ---- 意向内部通道：思考/整理只在内核留记录，不出声（2026-11-13 定案）----
 // goal_context/goal_update MCP 后端
 std::string life_goal_context();

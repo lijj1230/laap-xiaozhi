@@ -17,6 +17,9 @@ public:
   int count();
   bool apply(const std::string& llmOutput);  // 解析落盘（合并语义），返回 true=确实更新
   void clear();
+  // 快照恢复后必须调：否则 loaded_=true 的旧 cache_ 会在下次 apply 合并时
+  // 把恢复结果整个写回（审查 D-P1，与 skills.invalidateCache 同因）
+  void invalidateCache() { std::lock_guard<std::mutex> g(mux_); loaded_ = false; cache_.clear(); }
 
 private:
   std::string cache_;

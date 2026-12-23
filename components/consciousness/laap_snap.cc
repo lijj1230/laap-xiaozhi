@@ -2,6 +2,9 @@
 #include "laap_fs.h"
 #include "laap_memory.h"   // 恢复后 memory.onRestored() 对齐 RAM 计数
 #include "laap_skills.h"   // 恢复 skills 后 invalidateCache()（RAM 旧表不得覆盖恢复结果）
+#include "laap_rules.h"    // 恢复 rules 后 invalidateCache()（审查 D-P1）
+#include "laap_cognition.h" // 恢复 evolution/goals 后 mind.restoreReload()
+#include "laap_life.h"     // 恢复 lessons 后 life_lessons_reload()
 #include <cstring>
 #include <cstdio>
 #include <ctime>
@@ -72,6 +75,12 @@ bool laapSnapMake(const char* name, bool force) {
   const SnapEntry* e = findEntry(name);
   if (e == nullptr || !dirReady()) return false;
   if (!fs_exists(e->path)) return false;          // 源文件还没有（首次启动）→ 没什么可拍
+  // 审查 D-P3：copyFile 的 1MB 上限是静默截断——超限源文件拍出残件，恢复时会把
+  // 截断版写回活文件（尾部记忆静默丢失）。宁可不拍也不拍残件
+  if (fs_size(e->path) > (1u << 20)) {
+    ESP_LOGW(TAG, "%s 源文件 %uB 超 1MB 快照上限，拒绝拍摄（防残件）", name, (unsigned)fs_size(e->path));
+    return false;
+  }
   std::string newest = snapPath(name, 1);
   if (!force && fs_exists(newest)) {
     uint32_t lw = fs_mtime(newest);
@@ -101,7 +110,8 @@ bool laapSnapMake(const char* name, bool force) {
     fs_remove(to);
     if (fs_exists(from)) fs_rename(from, to);
   }
-  fs_remove(newest);
+  // 审查 D-P3：littlefs rename 原子替换——先 remove 会在两步间掉电时丢掉整个
+  // 最新版（可用版本退化一格），直接 rename
   fs_rename(tmp, newest);
   ESP_LOGI(TAG, "%s 已快照（%s）", name, e->path);
   return true;
@@ -148,23 +158,28 @@ bool laapSnapRestore(const char* name, int ver) {
     ESP_LOGW(TAG, "%s 恢复拷贝失败（活文件未动）", name);
     return false;
   }
-  fs_remove(e->path);
+  // 审查 D-P2：littlefs rename 是原子替换（laap_fs 同款论证）——先 remove 会在
+  // 两步之间留掉电窗口（活自我文件凭空消失且无自动回收），直接 rename
   if (!fs_rename(restPath, e->path)) {
-    // rename 失败（几乎不可能——同目录原子替换；防御）：活文件已被删，回滚 .pre
-    ESP_LOGE(TAG, "%s 转正失败，尝试从 .pre 回滚", name);
-    if (fs_exists(prePath + ".tmp")) {
-      fs_rename(prePath + ".tmp", e->path);
-      fs_remove(prePath);
-    }
+    // rename 失败（几乎不可能——同目录原子替换；防御）：活文件未动，仅清理
+    ESP_LOGE(TAG, "%s 转正失败（活文件未动）", name);
+    fs_remove(restPath);
     return false;
   }
   if (fs_exists(prePath + ".tmp")) {
     fs_remove(prePath);
     fs_rename(prePath + ".tmp", prePath);
   }
-  memory.onRestored();   // 恢复后对齐 RAM 计数（工作环下次 reload 时重建）
-  if (std::string(name) == "skills") skills.invalidateCache();   // 对抗审查 P2-5：RAM 旧表
-  ESP_LOGI(TAG, "%s 已恢复到第 %d 版（原状态在 .pre）", name, ver);   // 不失效=下次 save 把恢复撤销
+  memory.onRestored();   // 恢复后对齐 RAM 计数（恢复任何文件都重数一遍，无害）
+  // 审查 D-P1：每个载体的 RAM 缓存都要失效——不失效则旧 RAM 状态会把恢复结果
+  // 静默覆盖回去（skills：save 前旧表直写；rules：下次 apply 合并旧 cache_；
+  // evolution/goals：saveEvolution 96 拍节流一到期即覆盖；lessons：下次 save 回写旧证据表）
+  const std::string n(name);
+  if (n == "skills") skills.invalidateCache();
+  else if (n == "rules") rules.invalidateCache();
+  else if (n == "evolution" || n == "goals") mind.restoreReload();
+  else if (n == "lessons") life_lessons_reload();
+  ESP_LOGI(TAG, "%s 已恢复到第 %d 版（原状态在 .pre）", name, ver);
   return true;
 }
 

@@ -15,12 +15,12 @@ namespace laap {
 
 class MemorySystem {
 public:
-  bool begin();                                          // 挂载+残尾修复+计数+净化+重建工作环
-  void logEvent(const char* role, const std::string& text);   // 工作环+情景记忆
+  bool begin();                                          // 挂载+残尾修复+计数+净化
+  void logEvent(const char* role, const std::string& text);   // 情景记忆
   // P1-2 目标工作事件：importance 固定较高并带目标标签（检索时按 goal 加权）
   void logGoalEvent(const char* role, const std::string& text, const std::string& goal);
-  std::string recentContext(int maxChars);
-  // recentContextExcluding/recentTurns/clearAll 已删（2026-12-21 审计：零调用死接口）
+  // recentContext/recentContextExcluding/recentTurns/clearAll 已删（2026-12 审计：
+  // 全部零调用死接口——工作记忆环整链退役；git 历史可找回）
 
   // 召回：关键词通道+关系事实，资源适配度调制深度（语义向量已删，MCP-first 简化）
   std::string recallSmart(const std::string& query, int maxChars, bool allowNet = true);
@@ -49,7 +49,6 @@ public:
   void applyTidyOps(const std::string& opsJson);         // [{"n":行号,"op":"del"}] ≤12 条
   float noveltyOf(const std::string& text);              // 新颖度 0..1（-1=无法评估；关键词基线）
   void onRestored();                                     // 快照恢复后对齐 RAM 计数
-  void reloadWork();                                     // 从盘上末段重建工作环
 
   uint32_t count() const;
 
@@ -59,9 +58,6 @@ public:
   std::atomic<int> lastImp{2};
 
 private:
-  static const int WORK_MAX = 40;
-  std::string work_[WORK_MAX];
-  int workHead_ = 0, workLen_ = 0;
   uint32_t count_ = 0;
   // 跨任务串行：心跳写（记账/整理）与协议任务、httpd 任务读（召回/面板）并发。
   // 递归锁：recallSmart→relationsFor、logEvent→appendEpisodic→rewrite 等内部再入
